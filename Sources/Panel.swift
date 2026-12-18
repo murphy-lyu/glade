@@ -13,8 +13,8 @@ struct Panel: View {
     @SwiftUI.State private var expansionOverrides: [String: Bool] = [:]
     @SwiftUI.State private var scanScrollRequest = false
     @SwiftUI.State private var showingCleanupHistory = false
-    @SwiftUI.State private var historyScrollRequest = false
     @SwiftUI.State private var armedPlan: UUID?
+    @SwiftUI.State private var expandedCleanupPlan: UUID?
     @SwiftUI.State private var selectedReceiptID: UUID?
     @SwiftUI.State private var showingDevelopmentCleanup = false
     @SwiftUI.State private var showingRepositories = false
@@ -35,17 +35,24 @@ struct Panel: View {
     private let muted = Color.white.opacity(0.72)
     private let accent = Color(white: 0.89)
     private let accentInk = Color(white: 0.14)
-    private enum Section: Hashable { case top, project, history }
+    private let toolCardSpacing: CGFloat = 8
+    private enum Section: Hashable { case top, project }
     private var candidates: [Candidate] { model.result?.tools.flatMap(\.candidates) ?? [] }
     private var candidateBytes: Int64 { candidates.reduce(0) { $0 + $1.bytes } }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header.padding(.bottom, 11)
-            rule
-            overviewPage
-            rule
-            footer.padding(.top, 11)
+        ZStack {
+            VStack(spacing: 0) {
+                header.padding(.bottom, 11)
+                rule
+                overviewPage
+                rule
+                footer.padding(.top, 11)
+            }
+            .opacity(showingCleanupHistory ? 0 : 1)
+            .allowsHitTesting(!showingCleanupHistory)
+            .accessibilityHidden(showingCleanupHistory)
+            if showingCleanupHistory { historyPage }
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 16)
@@ -98,8 +105,6 @@ struct Panel: View {
                     rule
                     projectSection.id(Section.project)
                     protected
-                    rule
-                    historySection.id(Section.history)
                 }
                 .padding(.horizontal, 1)
                 .id(Section.top)
@@ -107,10 +112,6 @@ struct Panel: View {
             .onChange(of: scanScrollRequest) { _ in scroll.scrollTo(Section.top, anchor: .top) }
             .onChange(of: projectScrollRequest) { _ in scroll.scrollTo(Section.project, anchor: .top) }
             .onChange(of: projectFolder) { _ in scroll.scrollTo(Section.project, anchor: .top) }
-            .onChange(of: historyScrollRequest) { _ in scroll.scrollTo(Section.history, anchor: .top) }
-            .onChange(of: model.cleanupHistoryRunning) { loading in
-                if !loading && showingCleanupHistory { scroll.scrollTo(Section.history, anchor: .top) }
-            }
         }
     }
 
@@ -522,10 +523,7 @@ struct Panel: View {
             protectionBadge(L("Git 仓库"), icon: "point.3.connected.trianglepath.dotted")
             protectionBadge(L("AI 会话"), icon: "sparkle")
             Menu {
-                Button(L("清理记录")) {
-                    if !showingCleanupHistory { openCleanupHistory() }
-                    historyScrollRequest.toggle()
-                }.disabled(model.cleanupRunning)
+                Button(L("清理记录"), action: openCleanupHistory).disabled(model.cleanupRunning)
                 Divider()
                 Button(L("设置…")) { showPreferences(.general) }.keyboardShortcut(",")
                 Button(L("关于 Glade")) { showPreferences(.about) }
@@ -675,7 +673,7 @@ struct Panel: View {
                     }
                 } else {
                     ForEach(tool.candidates) { candidate in
-                        candidateRow(candidate, showCheckbox: tool.candidates.count > 1).padding(.top, 4)
+                        candidateRow(candidate, showCheckbox: tool.candidates.count > 1).padding(.top, toolCardSpacing)
                     }
                 }
                 if tool.issues > 0 {
@@ -889,31 +887,55 @@ struct Panel: View {
     }
 
     private func cleanupDetails(_ plan: CleanupPlan) -> some View {
-        DisclosureGroup(L("清理明细 · %@ 项 · %@", String(describing: plan.entries.count), String(describing: sizeText(plan.bytes)))) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(displayPath(plan.source))
-                    .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                Text(L("可从清理记录恢复。清空废纸篓后才会释放空间。"))
-                if plan.isXcode {
-                    Text(L("请先退出 Xcode 并结束命令行构建。下次构建会重新生成这些文件。"))
+        let expanded = expandedCleanupPlan == plan.id
+        let title = L("清理明细 · %@ 项 · %@", String(plan.entries.count), sizeText(plan.bytes))
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                // Remove the file rows and their height in the same layout update.
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { expandedCleanupPlan = expanded ? nil : plan.id }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 9)
+                        .accessibilityHidden(true)
+                    Text(title)
                 }
-                if plan.eligibleCount > plan.entries.count {
-                    Text(L("本批为 %@ 个符合条件的文件中占用最大的 %@ 个。", String(describing: plan.eligibleCount.formatted()), String(describing: plan.entries.count)))
-                }
-                ForEach(plan.entries) { entry in
-                    HStack {
-                        Text(entry.name).lineLimit(1).truncationMode(.middle)
-                            .font(.system(size: 10, design: .monospaced))
-                        Spacer()
-                        Text(sizeText(entry.identity.allocated)).monospacedDigit()
+                .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? L("已展开") : L("已收起"))
+            if expanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(displayPath(plan.source))
+                        .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                    Text(L("可从清理记录恢复。清空废纸篓后才会释放空间。"))
+                    if plan.isXcode {
+                        Text(L("请先退出 Xcode 并结束命令行构建。下次构建会重新生成这些文件。"))
+                    }
+                    if plan.eligibleCount > plan.entries.count {
+                        Text(L("本批为 %@ 个符合条件的文件中占用最大的 %@ 个。", plan.eligibleCount.formatted(), String(plan.entries.count)))
+                    }
+                    ForEach(plan.entries) { entry in
+                        HStack {
+                            Text(entry.name).lineLimit(1).truncationMode(.middle)
+                                .font(.system(size: 10, design: .monospaced))
+                            Spacer()
+                            Text(sizeText(entry.identity.allocated)).monospacedDigit()
+                        }
                     }
                 }
-            }.foregroundStyle(muted).padding(.top, 8)
+                .foregroundStyle(muted)
+                .padding(.top, 8)
+            }
         }
         .font(.system(size: 12))
         .padding(12)
         .background { cardSurface }
-        .padding(.top, 8)
+        .padding(.top, toolCardSpacing)
         .id(plan.id)
     }
 
@@ -932,31 +954,33 @@ struct Panel: View {
         model.loadCleanupReceipts()
     }
 
-    private var historySection: some View {
+    private var historyPage: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                if showingCleanupHistory { showingCleanupHistory = false }
-                else { openCleanupHistory() }
-            } label: {
-                sectionLabel(L("清理记录"), icon: "clock.arrow.circlepath", expanded: showingCleanupHistory)
-            }.buttonStyle(.plain)
-                .disabled(model.cleanupRunning)
-                .accessibilityValue(showingCleanupHistory ? L("已展开") : L("已收起"))
-            if showingCleanupHistory {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        compactAction(L("刷新记录"), icon: "arrow.clockwise", enabled: !model.cleanupRunning) {
-                            model.loadCleanupReceipts()
-                        }
-                        if let receipt = activeReceipt {
-                            compactAction(L("恢复 %@ 项", String(describing: receipt.remaining)), icon: "arrow.uturn.backward",
-                                          enabled: !model.running && !model.cleanupRunning) {
-                                model.restoreCleanup(receipt)
-                            }
-                        }
+            HStack(spacing: 10) {
+                compactAction(L("返回概览"), icon: "chevron.left") { showingCleanupHistory = false }
+                    .keyboardShortcut(.escape, modifiers: [])
+                Text(L("清理记录")).font(.system(size: 18, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                compactAction(L("刷新记录"), icon: "arrow.clockwise", enabled: !model.cleanupRunning) {
+                    model.loadCleanupReceipts()
+                }
+                if let receipt = activeReceipt {
+                    compactAction(L("恢复 %@ 项", String(describing: receipt.remaining)), icon: "arrow.uturn.backward",
+                                  enabled: !model.running && !model.cleanupRunning) {
+                        model.restoreCleanup(receipt)
                     }
+                }
+            }
+            .padding(.bottom, 11)
+            rule
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     if model.cleanupHistoryRunning {
                         Text(L("正在处理清理记录…")).foregroundStyle(muted)
+                    }
+                    if let message = model.cleanupMessage {
+                        Text(message).foregroundStyle(muted).textSelection(.enabled)
                     }
                     if let message = model.cleanupHistoryMessage {
                         Text(message).foregroundStyle(muted).textSelection(.enabled)
@@ -997,9 +1021,10 @@ struct Panel: View {
                         }
                     }
                 }
-                .font(.system(size: 12)).padding(.horizontal, 8).padding(.bottom, 10)
+                .font(.system(size: 12))
+                .padding(.vertical, 12)
             }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func cleanupReceiptRow(_ receipt: CleanupReceipt) -> some View {

@@ -96,6 +96,7 @@ private struct ProjectUsageLevel: Encodable {
 @MainActor
 final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let model = ScanModel()
+    private let scheduledChecks: ScheduledChecks
     let preferences: GladePreferences
     private let popover = NSPopover()
     private var item: NSStatusItem?
@@ -108,7 +109,9 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
     private let debugPopover: Bool
 
     init(debugDisplay: String?, debugProject: URL?, debugPopover: Bool) {
-        preferences = GladePreferences(defaultDockVisible: debugDisplay != nil)
+        let scheduledChecks = ScheduledChecks()
+        self.scheduledChecks = scheduledChecks
+        preferences = GladePreferences(scheduledChecks: scheduledChecks)
         self.debugDisplay = debugDisplay
         self.debugProject = debugDisplay == nil ? nil : debugProject
         self.debugPopover = debugDisplay != nil && debugPopover
@@ -132,15 +135,22 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         popover.delegate = self
         popover.contentViewController = makeHost()
         popover.contentSize = Panel.size
+        scheduledChecks.canCheck = { [weak model = self.model] in
+            guard let model else { return false }
+            return !model.running && !model.projectRunning && !model.developmentLoading && !model.cleanupRunning
+        }
+        scheduledChecks.showSettings = { [weak self] in self?.openPreferences(.scheduled) }
+        scheduledChecks.start()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { self.showPanel() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !popover.isShown { showPanel() }
+        if !preferences.focusVisibleWindow() && !popover.isShown { showPanel() }
         return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        scheduledChecks.stop()
         model.discardAndroidRecovery()
     }
 
@@ -254,7 +264,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
     }
 
     private func openPreferences(_ page: GladePreferences.Page) {
-        let parent = popover.contentViewController?.view.window ?? fallback
+        let parent = popover.isShown ? popover.contentViewController?.view.window : fallback
         preferences.show(page, parent: parent)
     }
 
