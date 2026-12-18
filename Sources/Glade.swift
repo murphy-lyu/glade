@@ -607,7 +607,7 @@ final class ScanModel: ObservableObject {
         cleanupPlan = nil
         runCleanup(activity: .move, refreshInventory: true) { storage in
             let outcome = try storage.execute(plan)
-            return (outcome, Result { try storage.receipts() })
+            return (outcome, Result { try storage.history() })
         } finished: { outcome, receipts in
             self.updateCleanupReceipts(receipts)
             if let note = outcome.note {
@@ -626,7 +626,7 @@ final class ScanModel: ObservableObject {
     func loadCleanupReceipts() {
         guard !cleanupRunning else { return }
         runCleanup(activity: .history) { storage in
-            (Result { try storage.receipts() }, AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()))
+            (Result { try storage.history() }, AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()))
         } finished: { legacy, android in
             self.updateCleanupReceipts(legacy)
             self.androidReceipts = android
@@ -639,7 +639,7 @@ final class ScanModel: ObservableObject {
         cleanupHistoryMessage = nil
         runCleanup(activity: .restore, refreshInventory: true) { storage in
             let outcome = try storage.restore(receipt)
-            return (outcome, Result { try storage.receipts() })
+            return (outcome, Result { try storage.history() })
         } finished: { outcome, receipts in
             let pending = outcome.skipped + outcome.unexpected
             self.cleanupMessage = pending == 0
@@ -650,11 +650,13 @@ final class ScanModel: ObservableObject {
         }
     }
 
-    private func updateCleanupReceipts(_ receipts: Result<[CleanupReceipt], Error>) {
+    private func updateCleanupReceipts(_ receipts: Result<CleanupHistory, Error>) {
         switch receipts {
         case let .success(updated):
-            cleanupReceipts = updated
-            cleanupHistoryMessage = nil
+            cleanupReceipts = updated.receipts
+            cleanupHistoryMessage = updated.unavailable > 0
+                ? L("有 %@ 条清理记录无法读取。", String(updated.unavailable))
+                : nil
         case let .failure(error):
             cleanupHistoryMessage = error.localizedDescription
         }

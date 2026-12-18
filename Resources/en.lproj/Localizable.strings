@@ -148,6 +148,7 @@
 "显示全部 %@ 个项目" = "Show All %@ Projects";
 "显示更多文件" = "Show More Files";
 "暂无清理记录。" = "No cleanup history.";
+"有 %@ 条清理记录无法读取。" = "Some cleanup records could not be read (%@).";
 "更多操作" = "More Actions";
 "最近使用 %@" = "Last used %@";
 "未匹配的模拟器映像" = "Unmatched Simulator Image";

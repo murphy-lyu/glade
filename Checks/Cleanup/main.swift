@@ -103,12 +103,12 @@ private func test(systemTrash: Bool) throws {
     try require(try Data(contentsOf: two) == replacement, "post-preview replacement changed")
     let batch = storage.trash.appendingPathComponent(finished.trashName!, isDirectory: true)
     defer { try? files.removeItem(at: batch) }
-    let onDisk = try storage.receipts()
+    let onDisk = try storage.history().receipts
     try require(onDisk.count == 1 && onDisk[0].remaining == 1 && onDisk[0].location == "废纸篓", "receipt failed to verify trashed file")
 
     // A lost final receipt must still locate and verify a batch already sent to Trash.
     try files.removeItem(at: journal.appendingPathComponent(plan.id.uuidString + ".result"))
-    let interrupted = try storage.receipts()
+    let interrupted = try storage.history().receipts
     try require(interrupted.count == 1 && !interrupted[0].finished && interrupted[0].remaining == 1, "interrupted batch could not recover")
     try replacement.write(to: one, options: .withoutOverwriting)
     let conflict = try storage.restore(interrupted[0])
@@ -118,30 +118,30 @@ private func test(systemTrash: Bool) throws {
     let restored = try storage.restore(interrupted[0])
     try require(restored.done == 1 && restored.skipped == 0, "restore did not move isolated fixture back")
     try require(try Data(contentsOf: one) == data, "restored archive differs")
-    try require(try storage.receipts().first?.remaining == 0, "receipt still shows a recoverable file")
-    try require(try storage.receipts().first?.restored == 1, "partial batch restoration missing after reopening")
+    try require(try storage.history().receipts.first?.remaining == 0, "receipt still shows a recoverable file")
+    try require(try storage.history().receipts.first?.restored == 1, "partial batch restoration missing after reopening")
 
     let legacyPlan = try storage.preview()
     let legacyOutcome = try storage.execute(legacyPlan)
     try require(legacyOutcome.done == 1 && legacyOutcome.skipped == 0, "legacy fixture must move every entry")
     if let trashName = legacyOutcome.trashName {
         defer { try? files.removeItem(at: storage.trash.appendingPathComponent(trashName)) }
-        let receipt = try storage.receipts().first { $0.id == legacyPlan.id }!
+        let receipt = try storage.history().receipts.first { $0.id == legacyPlan.id }!
         try require(receipt.restored == 0, "an unrestored batch was counted as restored")
         try require(try storage.restore(receipt).done == 1, "legacy fixture did not restore")
         let record = journal.appendingPathComponent(legacyPlan.id.uuidString + ".restored")
         try files.removeItem(at: record)
-        let migrated = try storage.receipts().first { $0.id == legacyPlan.id }
+        let migrated = try storage.history().receipts.first { $0.id == legacyPlan.id }
         try require(migrated?.restored == 1 && files.fileExists(atPath: record.path), "legacy restore was not backfilled")
 
         let interruptedRecord = ["completed": [] as [String], "pending": [one.lastPathComponent]]
         try JSONEncoder().encode(interruptedRecord).write(to: record, options: .atomic)
-        try require(try storage.receipts().first { $0.id == legacyPlan.id }?.restored == 1,
+        try require(try storage.history().receipts.first { $0.id == legacyPlan.id }?.restored == 1,
                     "interrupted restoration did not match the returned original")
         try require(try storage.restore(receipt).done == 0, "retry moved an already restored file")
         let parkedOriginal = cacheParent.appendingPathComponent("restored-original")
         try files.moveItem(at: one, to: parkedOriginal)
-        try require(try storage.receipts().first { $0.id == legacyPlan.id }?.restored == 1,
+        try require(try storage.history().receipts.first { $0.id == legacyPlan.id }?.restored == 1,
                     "persisted restoration vanished when the file was later moved")
         try files.moveItem(at: parkedOriginal, to: one)
     } else {
@@ -186,7 +186,13 @@ private func testStagedRecovery() throws {
     let outcome = try storage.execute(plan)
     try require(outcome.done == 1 && outcome.trashName == nil && outcome.note != nil, "trash failure must report staged recovery")
     try files.removeItem(at: journal.appendingPathComponent(plan.id.uuidString + ".result"))
-    let receipts = try storage.receipts()
+    let corruptManifest = journal.appendingPathComponent(UUID().uuidString + ".json")
+    let corruptData = Data("invalid historical receipt".utf8)
+    try corruptData.write(to: corruptManifest)
+    let history = try storage.history()
+    try require(history.unavailable == 1, "an unreadable historical receipt must be counted without blocking recovery")
+    try require(try Data(contentsOf: corruptManifest) == corruptData, "the unreadable record must be retained")
+    let receipts = history.receipts
     try require(receipts.count == 1 && receipts[0].remaining == 1 && receipts[0].location == "Glade 暂存区"
                 && !receipts[0].finished, "interrupted staged batch could not be recovered")
     try require(try storage.restore(receipts[0]).done == 1, "could not restore staged file")
@@ -233,7 +239,7 @@ private func testXcode() throws {
     try require(changed.done == 1 && changed.skipped == 1, "changed identity was not skipped")
     try require(!files.fileExists(atPath: arm.path) && files.fileExists(atPath: intel.path), "wrong original path was moved")
     try require(files.fileExists(atPath: unknown.path), "unrecognized file was moved")
-    let first = try storage.receipts()
+    let first = try storage.history().receipts
     try require(first.count == 1 && first[0].remaining == 1, "Xcode batch was not found")
     try require(try storage.restore(first[0]).done == 1, "Xcode restore failed")
     try require(try Data(contentsOf: arm) == data, "restored object differs")
@@ -241,13 +247,13 @@ private func testXcode() throws {
     let result = try storage.execute(retry)
     try require(result.done == 2, "same leaf names in different folders collided")
     try Data("replacement".utf8).write(to: arm)
-    guard let receipt = try storage.receipts().first(where: { $0.id == retry.id }) else {
+    guard let receipt = try storage.history().receipts.first(where: { $0.id == retry.id }) else {
         throw TestFailure("missing second Xcode receipt")
     }
     let restored = try storage.restore(receipt)
     try require(restored.done == 1 && restored.skipped == 1, "restore must preserve a replacement")
     try require(try Data(contentsOf: arm) == Data("replacement".utf8), "restore overwrote a replacement")
-    try require(try storage.receipts().first(where: { $0.id == retry.id })?.remaining == 1, "conflicting original lost receipt")
+    try require(try storage.history().receipts.first(where: { $0.id == retry.id })?.remaining == 1, "conflicting original lost receipt")
     print("Xcode cleanup checks passed (isolated Trash, two nested paths, change, busy and restore conflict).")
 }
 

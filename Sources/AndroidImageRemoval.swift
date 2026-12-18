@@ -115,22 +115,53 @@ enum AndroidImageRemoval {
         defer { close(lock) }
         guard
               let stored = readReceipt(folder), stored.id == record.id, stored.item.path == record.item.path,
-              stored.sdk == record.sdk, try verifyBackup(stored, folder: folder) else {
+              stored.sdk == record.sdk, sdkRoot(for: stored.item)?.path == record.sdk.path,
+              try verifyBackup(stored, folder: folder) else {
             throw CleanupError(L("无法核实 Android 恢复副本。"))
         }
         guard let package = stored.item.androidPackage else { throw CocoaError(.fileReadUnknown) }
-        let target = package.id.split(separator: ";").reduce(record.sdk) { path, name in
-            path.appendingPathComponent(String(name), isDirectory: true)
-        }
-        let parent = target.deletingLastPathComponent()
         try checkAndroidIdle()
-        guard parent.path == parent.resolvingSymlinksInPath().path,
-              let identity = AndroidImagePackage.DirectoryIdentity(parent), identity.device == stored.backupIdentity.device,
-              renamex_np(folder.appendingPathComponent("image").path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+        let parts = package.id.components(separatedBy: ";")
+        guard let leaf = parts.last,
+              restoreBackup(from: folder, to: stored.sdk, parents: parts.dropLast(), name: leaf,
+                            identity: stored.backupIdentity) else {
             throw CleanupError(L("无法原位恢复 Android 镜像；已有文件不会被覆盖。"))
         }
         try Data().write(to: folder.appendingPathComponent("restored"), options: .atomic)
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("official.zip"))
+    }
+
+    private static func restoreBackup(from folder: URL, to sdk: URL, parents: ArraySlice<String>,
+                                      name: String, identity: AndroidImagePackage.DirectoryIdentity) -> Bool {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let source = open(folder.path, flags)
+        guard source >= 0 else { return false }
+        defer { close(source) }
+        var target = open(sdk.path, flags)
+        guard target >= 0 else { return false }
+        defer { close(target) }
+        var info = stat()
+        guard fstat(target, &info) == 0, info.st_dev == identity.device else { return false }
+
+        var parent = sdk
+        for part in parents {
+            var child = openat(target, part, flags)
+            if child < 0, errno == ENOENT {
+                guard mkdirat(target, part, 0o755) == 0 || errno == EEXIST else { return false }
+                child = openat(target, part, flags)
+            }
+            guard child >= 0 else { return false }
+            close(target)
+            target = child
+            parent.appendPathComponent(part, isDirectory: true)
+            guard fstat(target, &info) == 0, info.st_dev == identity.device else { return false }
+        }
+        let parentIdentity = AndroidImagePackage.DirectoryIdentity(parent)
+        var backup = stat()
+        return parent.path == parent.resolvingSymlinksInPath().path && parentIdentity?.device == info.st_dev
+            && parentIdentity?.inode == info.st_ino && fstatat(source, "image", &backup, AT_SYMLINK_NOFOLLOW) == 0
+            && backup.st_mode & S_IFMT == S_IFDIR && backup.st_dev == identity.device && backup.st_ino == identity.inode
+            && renameatx_np(source, "image", target, name, UInt32(RENAME_EXCL)) == 0
     }
 
     private static func verifyBackup(_ record: Receipt, folder: URL) throws -> Bool {

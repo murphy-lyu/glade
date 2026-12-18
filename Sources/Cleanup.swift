@@ -74,6 +74,11 @@ struct CleanupReceipt: Identifiable {
     var id: UUID { plan.id }
 }
 
+struct CleanupHistory {
+    let receipts: [CleanupReceipt]
+    let unavailable: Int
+}
+
 private struct CleanupRestoration: Codable {
     var completed = Set<String>()
     var pending = Set<String>()
@@ -202,25 +207,33 @@ struct CleanupStorage {
         }
     }
 
-    func receipts() throws -> [CleanupReceipt] {
+    func history() throws -> CleanupHistory {
         let directory = try openJournal()
         defer { close(directory) }
-        return try names(in: directory).filter { $0.hasSuffix(".json") }.map { name in
-            let manifest = try JSONDecoder().decode(CleanupManifest.self, from: readRecord(name, in: directory))
-            let plan = manifest.plan
-            try validate(plan)
-            guard name == plan.id.uuidString + ".json" else { throw CleanupError(L("清理记录的批次号不一致。")) }
-            let outcome = recordedOutcome(plan.id, in: directory)
-            let batch = try locateBatch(manifest, outcome: outcome, in: directory)
-            defer { if let batch { close(batch.fd) } }
-            let contents = try batch.map { Set(try names(in: $0.fd)) } ?? []
-            let recoverable = batch.map { verifiedEntries(plan, names: contents, in: $0.fd) } ?? []
-            let restored = try restoredCount(plan, outcome: outcome, contents: contents, journalDirectory: directory)
-            return CleanupReceipt(plan: plan, location: batch.map { $0.inTrash ? L("废纸篓") : L("Glade 暂存区") },
-                                  remaining: recoverable.count, remainingBytes: recoverable.reduce(0) { $0 + $1.identity.allocated },
-                                  unexpected: contents.count - recoverable.count, finished: outcome != nil,
-                                  moved: outcome?.done, restored: restored)
-        }.sorted { $0.plan.created > $1.plan.created }
+        var receipts: [CleanupReceipt] = []
+        var unavailable = 0
+        for name in try names(in: directory) where name.hasSuffix(".json") {
+            do {
+                let manifest = try JSONDecoder().decode(CleanupManifest.self, from: readRecord(name, in: directory))
+                let plan = manifest.plan
+                try validate(plan)
+                guard name == plan.id.uuidString + ".json" else { throw CleanupError(L("清理记录的批次号不一致。")) }
+                let outcome = recordedOutcome(plan.id, in: directory)
+                let batch = try locateBatch(manifest, outcome: outcome, in: directory)
+                defer { if let batch { close(batch.fd) } }
+                let contents = try batch.map { Set(try names(in: $0.fd)) } ?? []
+                let recoverable = batch.map { verifiedEntries(plan, names: contents, in: $0.fd) } ?? []
+                let restored = try restoredCount(plan, outcome: outcome, contents: contents, journalDirectory: directory)
+                receipts.append(CleanupReceipt(plan: plan, location: batch.map { $0.inTrash ? L("废纸篓") : L("Glade 暂存区") },
+                                               remaining: recoverable.count,
+                                               remainingBytes: recoverable.reduce(0) { $0 + $1.identity.allocated },
+                                               unexpected: contents.count - recoverable.count, finished: outcome != nil,
+                                               moved: outcome?.done, restored: restored))
+            } catch {
+                unavailable += 1
+            }
+        }
+        return CleanupHistory(receipts: receipts.sorted { $0.plan.created > $1.plan.created }, unavailable: unavailable)
     }
 
     func restore(_ receipt: CleanupReceipt) throws -> CleanupOutcome {

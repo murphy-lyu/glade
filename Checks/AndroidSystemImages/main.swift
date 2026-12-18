@@ -140,6 +140,46 @@ try Data(repeating: 2, count: 4096).write(to: verificationImage.appendingPathCom
 let matchedWithModifiedFile = try AndroidImageContents.verifyInstalledImage(verificationItem, against: recoveryFixture)
 precondition(!matchedWithModifiedFile)
 
+if CommandLine.arguments.contains("--restore-missing-parents") {
+    let sdk = verificationHome.appendingPathComponent("Library/Android/sdk", isDirectory: true)
+    let journal = sdk.appendingPathComponent(".glade-image-recovery", isDirectory: true)
+    let id = UUID()
+    let folder = journal.appendingPathComponent(id.uuidString, isDirectory: true)
+    for directory in [journal, folder] {
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    }
+    let original = Data(repeating: 1, count: 4096)
+    try original.write(to: verificationImage.appendingPathComponent("system.img"))
+    let backup = folder.appendingPathComponent("image", isDirectory: true)
+    try fm.moveItem(at: verificationImage, to: backup)
+    try fm.copyItem(at: bundle, to: folder.appendingPathComponent("official.zip"))
+    let receipt = AndroidImageRemoval.Receipt(id: id, item: verificationItem, sdk: sdk,
+        archive: bundleMetadata, backupIdentity: AndroidImagePackage.DirectoryIdentity(backup)!)
+    try JSONEncoder().encode(receipt).write(to: folder.appendingPathComponent("receipt.json"))
+    let images = sdk.appendingPathComponent("system-images", isDirectory: true)
+    try fm.removeItem(at: images)
+    let outside = home.appendingPathComponent("other-sdk-images", isDirectory: true)
+    try fm.createDirectory(at: outside, withIntermediateDirectories: false)
+    try fm.createSymbolicLink(at: images, withDestinationURL: outside)
+    precondition((try? AndroidImageRemoval.restore(receipt)) == nil && receipt.canRestore)
+    let outsideFiles = try fm.contentsOfDirectory(atPath: outside.path)
+    precondition(outsideFiles.isEmpty)
+    try fm.removeItem(at: images)
+
+    try fm.createDirectory(at: verificationImage, withIntermediateDirectories: true)
+    let collision = verificationImage.appendingPathComponent("new-content")
+    try Data([9]).write(to: collision)
+    precondition((try? AndroidImageRemoval.restore(receipt)) == nil)
+    let retained = try Data(contentsOf: collision)
+    precondition(retained == Data([9]))
+    try fm.removeItem(at: images)
+
+    try AndroidImageRemoval.restore(receipt)
+    let restored = try Data(contentsOf: verificationImage.appendingPathComponent("system.img"))
+    precondition(restored == original && receipt.restored && !receipt.canRestore)
+    print("PASS: Android restore recreated removed SDK parents without following symlinks or overwriting an image")
+}
+
 if CommandLine.arguments.contains("--live-catalog") {
     let liveID = "system-images;android-35;google_apis;arm64-v8a"
     let exact = AndroidImagePackage(id: liveID, revision: AndroidImagePackage.Revision(
