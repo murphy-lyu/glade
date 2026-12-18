@@ -1,0 +1,789 @@
+import Darwin
+import Foundation
+import zlib
+
+struct CleanupError: LocalizedError {
+    let errorDescription: String?
+
+    init(_ message: String) { errorDescription = message }
+}
+
+struct CleanupIdentity: Codable, Equatable {
+    let device: Int32
+    let inode: UInt64
+    let size: Int64
+    let allocated: Int64
+    let modified: Int
+    let modifiedNS: Int
+    let changed: Int
+    let changedNS: Int
+
+    init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        allocated = info.st_blocks * 512
+        modified = info.st_mtimespec.tv_sec
+        modifiedNS = info.st_mtimespec.tv_nsec
+        changed = info.st_ctimespec.tv_sec
+        changedNS = info.st_ctimespec.tv_nsec
+    }
+
+    func sameObject(as other: Self) -> Bool { device == other.device && inode == other.inode }
+
+    func matchesMovedFile(_ other: Self) -> Bool {
+        sameObject(as: other) && size == other.size && allocated == other.allocated
+            && modified == other.modified && modifiedNS == other.modifiedNS
+    }
+}
+
+struct CleanupEntry: Codable, Identifiable, Equatable {
+    let name: String
+    let identity: CleanupIdentity
+    var id: String { name }
+}
+
+struct CleanupPlan: Codable, Identifiable, Equatable {
+    let id: UUID
+    let created: Date
+    let source: URL
+    let directory: CleanupIdentity
+    let entries: [CleanupEntry]
+    let eligibleCount: Int
+    var xcodeWorkspace: URL? = nil
+    var isXcode: Bool { xcodeWorkspace != nil }
+    var title: String { isXcode ? L("Xcode 编译产物") : L("Gradle 构建缓存") }
+    var bytes: Int64 { entries.reduce(0) { $0 + $1.identity.allocated } }
+    var trashName: String { "Glade-\(id.uuidString)" }
+}
+
+struct CleanupManifest: Codable {
+    let plan: CleanupPlan
+    let batch: CleanupIdentity
+}
+
+struct CleanupReceipt: Identifiable {
+    let plan: CleanupPlan
+    let location: String?
+    let remaining: Int
+    let remainingBytes: Int64
+    let unexpected: Int
+    let finished: Bool
+    let moved: Int?
+    let restored: Int
+    var id: UUID { plan.id }
+}
+
+private struct CleanupRestoration: Codable {
+    var completed = Set<String>()
+    var pending = Set<String>()
+}
+
+struct CleanupOutcome: Codable {
+    let done: Int
+    let skipped: Int
+    let unexpected: Int
+    var trashName: String? = nil
+    var note: String? = nil
+}
+
+struct CleanupStorage {
+    static var personal: Self {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return Self(
+            source: home.appendingPathComponent(".gradle/caches/build-cache-1", isDirectory: true),
+            trash: home.appendingPathComponent(".Trash", isDirectory: true),
+            journal: home.appendingPathComponent("Library/Application Support/Glade/Cleanup", isDirectory: true),
+            xcodeRoot: home.appendingPathComponent("Library/Developer/Xcode/DerivedData", isDirectory: true)
+        )
+    }
+
+    let source: URL
+    let trash: URL
+    let journal: URL
+    var usesSystemTrash = true
+    var xcodeRoot: URL? = nil
+    var xcodeIsBusy: @Sendable () throws -> Bool = { try Self.isXcodeRunning() }
+    private let tag = Array("Signature: 8a477f597d28d172789f06886806bc55\n".utf8)
+    private let lockName = "build-cache-1.lock"
+
+    func preview() throws -> CleanupPlan {
+        let directory = try openDirectory(source)
+        defer { close(directory) }
+        let directoryIdentity = CleanupIdentity(try directoryInfo(directory, privateDirectory: false))
+        try verifyCacheTag()
+        try checkLock(directory) { _ in }
+        let entries = try names(in: directory).compactMap { name -> CleanupEntry? in
+            guard validName(name), let identity = try? archive(directory, name, minimumAge: 300) else { return nil }
+            return CleanupEntry(name: name, identity: identity)
+        }.sorted {
+            if $0.identity.allocated == $1.identity.allocated { return $0.name < $1.name }
+            return $0.identity.allocated > $1.identity.allocated
+        }
+        return CleanupPlan(id: UUID(), created: Date(), source: source, directory: directoryIdentity,
+                           entries: Array(entries.prefix(128)), eligibleCount: entries.count)
+    }
+
+    func previewXcode(at output: URL) throws -> CleanupPlan {
+        guard let root = xcodeRoot, validXcodeSource(output),
+              let workspace = XcodeBuildArtifacts.verifiedWorkspace(for: output),
+              let preview = try XcodeBuildArtifacts.scan(root: root)
+                .first(where: { $0.path == output.path })?.xcodePreview else {
+            throw CleanupError(L("无法核实此 Xcode 编译目录或工程归属。"))
+        }
+        let directory = try openDirectory(output)
+        defer { close(directory) }
+        let identity = CleanupIdentity(try directoryInfo(directory, privateDirectory: false))
+        let entries = preview.files.compactMap { file -> CleanupEntry? in
+            guard validXcodeName(file.relativePath), let identity = try? sourceEntry(
+                file.relativePath, in: directory, isXcode: true
+            ) else { return nil }
+            return CleanupEntry(name: file.relativePath, identity: identity)
+        }.sorted {
+            if $0.identity.allocated == $1.identity.allocated { return $0.name < $1.name }
+            return $0.identity.allocated > $1.identity.allocated
+        }
+        return CleanupPlan(id: UUID(), created: Date(), source: output, directory: identity,
+                           entries: Array(entries.prefix(128)), eligibleCount: entries.count, xcodeWorkspace: workspace)
+    }
+
+    func execute(_ plan: CleanupPlan) throws -> CleanupOutcome {
+        try validate(plan)
+        guard plan.created.timeIntervalSinceNow > -900 else {
+            throw CleanupError(L("预览已过期，请重新生成。"))
+        }
+        return try withSource(plan) { cache, sourceIsCurrent in
+            let journalDirectory = try openJournal()
+            defer { close(journalDirectory) }
+            let filename = plan.id.uuidString + ".json"
+            guard mkdirat(journalDirectory, plan.trashName, 0o700) == 0 else { throw failure(L("建立暂存批次")) }
+            let batch = try childDirectory(journalDirectory, plan.trashName)
+            defer { close(batch) }
+            let batchIdentity = CleanupIdentity(try directoryInfo(batch, privateDirectory: true))
+            guard batchIdentity.device == plan.directory.device else {
+                throw CleanupError(L("缓存与暂存目录位于不同磁盘，已停止本批。"))
+            }
+            try writeJournal(CleanupManifest(plan: plan, batch: batchIdentity), name: filename, in: journalDirectory)
+
+            var done = 0
+            var unexpected = 0
+            for (index, entry) in plan.entries.enumerated() {
+                guard sourceIsCurrent(), currentObject(batch, under: journalDirectory, name: plan.trashName) else { break }
+                let staged = batchName(entry, index: index, plan: plan)
+                let result = try? withParent(entry.name, in: cache) { parent, name -> Int in
+                    let descriptor = try openRegular(parent, name, write: false)
+                    defer { close(descriptor) }
+                    let current = try checkedFile(descriptor, originalName: name, isXcode: plan.isXcode, minimumAge: 300)
+                    guard current == entry.identity, currentObject(descriptor, under: parent, name: name),
+                          parentIsCurrent(parent, for: entry.name, in: cache), sourceIsCurrent(),
+                          move(name, from: parent, to: batch, as: staged) else { return 0 }
+                    if let moved = try? checkedFile(batch, staged, isXcode: plan.isXcode), current.matchesMovedFile(moved) {
+                        return fsync(parent) == 0 ? 1 : -1
+                    }
+                    return move(staged, from: batch, to: parent, as: name) ? 0 : -1
+                }
+                if result == 1 { done += 1 }
+                if result == -1 { unexpected += 1; break }
+            }
+            var outcome = CleanupOutcome(done: done, skipped: plan.entries.count - done - unexpected, unexpected: unexpected)
+            if done > 0 && unexpected == 0 {
+                do {
+                    guard fsync(batch) == 0, fsync(cache) == 0,
+                          currentObject(batch, under: journalDirectory, name: plan.trashName) else {
+                        throw CleanupError(L("无法确认暂存批次状态。"))
+                    }
+                    outcome.trashName = try sendToTrash(plan.trashName, journalDirectory: journalDirectory)
+                } catch {
+                    outcome.note = error.localizedDescription
+                }
+            }
+            try writeJournal(outcome, name: plan.id.uuidString + ".result", in: journalDirectory)
+            return outcome
+        }
+    }
+
+    func receipts() throws -> [CleanupReceipt] {
+        let directory = try openJournal()
+        defer { close(directory) }
+        return try names(in: directory).filter { $0.hasSuffix(".json") }.map { name in
+            let manifest = try JSONDecoder().decode(CleanupManifest.self, from: readRecord(name, in: directory))
+            let plan = manifest.plan
+            try validate(plan)
+            guard name == plan.id.uuidString + ".json" else { throw CleanupError(L("清理记录的批次号不一致。")) }
+            let outcome = recordedOutcome(plan.id, in: directory)
+            let batch = try locateBatch(manifest, outcome: outcome, in: directory)
+            defer { if let batch { close(batch.fd) } }
+            let contents = try batch.map { Set(try names(in: $0.fd)) } ?? []
+            let recoverable = batch.map { verifiedEntries(plan, names: contents, in: $0.fd) } ?? []
+            let restored = try restoredCount(plan, outcome: outcome, contents: contents, journalDirectory: directory)
+            return CleanupReceipt(plan: plan, location: batch.map { $0.inTrash ? L("废纸篓") : L("Glade 暂存区") },
+                                  remaining: recoverable.count, remainingBytes: recoverable.reduce(0) { $0 + $1.identity.allocated },
+                                  unexpected: contents.count - recoverable.count, finished: outcome != nil,
+                                  moved: outcome?.done, restored: restored)
+        }.sorted { $0.plan.created > $1.plan.created }
+    }
+
+    func restore(_ receipt: CleanupReceipt) throws -> CleanupOutcome {
+        let plan = receipt.plan
+        try validate(plan)
+        return try withSource(plan) { cache, sourceIsCurrent in
+            let directory = try openJournal()
+            defer { close(directory) }
+            let manifest = try JSONDecoder().decode(CleanupManifest.self, from: readRecord(plan.id.uuidString + ".json", in: directory))
+            guard manifest.plan == plan,
+                  let batch = try locateBatch(manifest, outcome: recordedOutcome(plan.id, in: directory), in: directory) else {
+                throw CleanupError(L("找不到已核对的暂存或废纸篓批次。"))
+            }
+            defer { close(batch.fd) }
+            let contents = Set(try names(in: batch.fd))
+            let restorationFile = restoreRecordName(plan)
+            let previous = try readRestoration(plan, in: directory)
+            var restoration = previous ?? CleanupRestoration()
+            restoration.completed.formUnion(returnedEntries(plan, named: restoration.pending, in: cache))
+            let upcoming = verifiedEntries(manifest.plan, names: contents, in: batch.fd)
+            restoration.pending = Set(upcoming.map(\.name)).subtracting(restoration.completed)
+            if !restoration.pending.isEmpty {
+                try writeJournal(restoration, name: restorationFile, in: directory, replacing: true)
+            }
+            var returned = Set<String>()
+            var skipped = 0
+            var unexpected = 0
+            for (index, entry) in manifest.plan.entries.enumerated() {
+                let staged = batchName(entry, index: index, plan: plan)
+                var info = stat()
+                if fstatat(batch.fd, staged, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                    if errno != ENOENT { skipped += 1 }
+                    continue
+                }
+                guard let descriptor = try? openRegular(batch.fd, staged, write: false) else {
+                    unexpected += 1
+                    continue
+                }
+                defer { close(descriptor) }
+                guard let current = try? checkedFile(descriptor, originalName: staged, isXcode: plan.isXcode),
+                      entry.identity.matchesMovedFile(current), currentObject(descriptor, under: batch.fd, name: staged) else {
+                    unexpected += 1
+                    continue
+                }
+                guard restoration.pending.contains(entry.name) else {
+                    skipped += 1
+                    continue
+                }
+                let result = try? withParent(entry.name, in: cache) { parent, name -> Int in
+                    guard sourceIsCurrent(), currentPath(batch.fd, at: batch.url),
+                          parentIsCurrent(parent, for: entry.name, in: cache),
+                          move(staged, from: batch.fd, to: parent, as: name) else { return 0 }
+                    if let restored = try? checkedFile(parent, name, isXcode: plan.isXcode), current.matchesMovedFile(restored) {
+                        return fsync(parent) == 0 ? 1 : -2
+                    }
+                    _ = move(name, from: parent, to: batch.fd, as: staged)
+                    return -1
+                }
+                if result == 1 { returned.insert(entry.name) }
+                else if result == -2 { throw failure(L("同步恢复目录")) }
+                else if result == -1 { unexpected += 1; break }
+                else { skipped += 1 }
+            }
+            if !restoration.pending.isEmpty || previous?.pending.isEmpty == false {
+                guard fsync(cache) == 0, fsync(batch.fd) == 0 else { throw failure(L("同步恢复后的目录")) }
+                restoration.completed.formUnion(returned)
+                restoration.pending = []
+                try writeJournal(restoration, name: restorationFile, in: directory, replacing: true)
+            }
+            return CleanupOutcome(done: returned.count, skipped: skipped, unexpected: unexpected)
+        }
+    }
+
+    private func verifiedEntries(_ plan: CleanupPlan, names: Set<String>, in directory: Int32) -> [CleanupEntry] {
+        plan.entries.enumerated().compactMap { index, entry in
+            let staged = batchName(entry, index: index, plan: plan)
+            guard names.contains(staged), let current = try? checkedFile(directory, staged, isXcode: plan.isXcode),
+                  entry.identity.matchesMovedFile(current) else { return nil }
+            return entry
+        }
+    }
+
+    private func restoreRecordName(_ plan: CleanupPlan) -> String { plan.id.uuidString + ".restored" }
+
+    private func readRestoration(_ plan: CleanupPlan, in directory: Int32) throws -> CleanupRestoration? {
+        let name = restoreRecordName(plan)
+        var info = stat()
+        if fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return nil }
+            throw failure(L("读取恢复记录"))
+        }
+        let record = try JSONDecoder().decode(CleanupRestoration.self, from: readRecord(name, in: directory))
+        let allowed = Set(plan.entries.map(\.name))
+        guard record.completed.union(record.pending).isSubset(of: allowed),
+              record.completed.isDisjoint(with: record.pending) else {
+            throw CleanupError(L("恢复记录与清理批次不一致。"))
+        }
+        return record
+    }
+
+    private func returnedEntries(_ plan: CleanupPlan, named names: Set<String>, in cache: Int32) -> Set<String> {
+        Set(plan.entries.compactMap { entry -> String? in
+            guard names.contains(entry.name), let identity = try? sourceEntry(entry.name, in: cache, isXcode: plan.isXcode),
+                  entry.identity.matchesMovedFile(identity) else { return nil }
+            return entry.name
+        })
+    }
+
+    private func restoredCount(_ plan: CleanupPlan, outcome: CleanupOutcome?, contents: Set<String>,
+                               journalDirectory: Int32) throws -> Int {
+        let record = try readRestoration(plan, in: journalDirectory)
+        if let record, record.pending.isEmpty { return record.completed.count }
+
+        let names: Set<String>
+        if let record {
+            names = record.pending
+        } else {
+            // Legacy receipts only disclose the moved count. A complete move and
+            // every original object back at its path are required to backfill.
+            guard contents.isEmpty, let outcome, outcome.done == plan.entries.count,
+                  outcome.skipped == 0, outcome.unexpected == 0 else { return 0 }
+            names = Set(plan.entries.map(\.name))
+        }
+        guard !names.isEmpty, let cache = try? openDirectory(plan.source) else { return record?.completed.count ?? 0 }
+        defer { close(cache) }
+        guard let info = try? directoryInfo(cache, privateDirectory: false),
+              plan.directory.sameObject(as: CleanupIdentity(info)) else { return record?.completed.count ?? 0 }
+        let returned = returnedEntries(plan, named: names, in: cache)
+        if let record { return record.completed.union(returned).count }
+        guard returned == names else { return 0 }
+        do {
+            try writeJournal(CleanupRestoration(completed: returned), name: restoreRecordName(plan),
+                             in: journalDirectory)
+        } catch {
+            // Another instance may have written the migration after our read.
+            if let migrated = try readRestoration(plan, in: journalDirectory) { return migrated.completed.count }
+            throw error
+        }
+        return returned.count
+    }
+
+    private func sendToTrash(_ name: String, journalDirectory: Int32) throws -> String {
+        if usesSystemTrash {
+            var result: NSURL?
+            try FileManager.default.trashItem(at: journal.appendingPathComponent(name), resultingItemURL: &result)
+            guard let url = result as URL?, url.deletingLastPathComponent().path == trash.path,
+                  validTrashName(url.lastPathComponent, batch: name) else {
+                throw CleanupError(L("macOS 返回了未识别的废纸篓位置，请在 Finder 中核对批次。"))
+            }
+            return url.lastPathComponent
+        }
+        let directory = try openDirectory(trash)
+        defer { close(directory) }
+        _ = try directoryInfo(directory, privateDirectory: true)
+        guard move(name, from: journalDirectory, to: directory) else { throw failure(L("移动隔离测试批次")) }
+        return name
+    }
+
+    private func recordedOutcome(_ id: UUID, in directory: Int32) -> CleanupOutcome? {
+        try? JSONDecoder().decode(CleanupOutcome.self, from: readRecord(id.uuidString + ".result", in: directory))
+    }
+
+    private func validTrashName(_ name: String, batch: String) -> Bool {
+        if name == batch { return true }
+        guard name.hasPrefix(batch + " ") else { return false }
+        return name.dropFirst(batch.count + 1).allSatisfy { $0.isASCII && $0.isNumber } && name.count > batch.count + 1
+    }
+
+    private func locateBatch(_ manifest: CleanupManifest, outcome: CleanupOutcome?, in directory: Int32)
+        throws -> (fd: Int32, url: URL, inTrash: Bool)? {
+        let name = manifest.plan.trashName
+        let stage = openat(directory, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if stage >= 0 {
+            return try verifiedBatch(stage, url: journal.appendingPathComponent(name), inTrash: false, manifest: manifest)
+        }
+        guard errno == ENOENT else { throw failure(L("打开暂存批次")) }
+        let trashName = outcome?.trashName ?? name
+        guard validTrashName(trashName, batch: name) else { throw CleanupError(L("废纸篓批次名称无效。")) }
+        let url = trash.appendingPathComponent(trashName, isDirectory: true)
+        // macOS permits access to an app's own batch by exact path while denying enumeration of ~/.Trash.
+        let descriptor = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if descriptor < 0 {
+            if errno == ENOENT { return nil }
+            throw failure(L("打开废纸篓内的清理批次"))
+        }
+        return try verifiedBatch(descriptor, url: url, inTrash: true, manifest: manifest)
+    }
+
+    private func verifiedBatch(_ fd: Int32, url: URL, inTrash: Bool, manifest: CleanupManifest)
+        throws -> (fd: Int32, url: URL, inTrash: Bool) {
+        do {
+            let identity = CleanupIdentity(try directoryInfo(fd, privateDirectory: true))
+            guard identity.sameObject(as: manifest.batch), currentPath(fd, at: url) else {
+                throw CleanupError(L("清理批次目录已变化。"))
+            }
+            return (fd, url, inTrash)
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    private func currentPath(_ descriptor: Int32, at url: URL) -> Bool {
+        var a = stat()
+        var b = stat()
+        return fstat(descriptor, &a) == 0 && lstat(url.path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino
+    }
+
+    private func validate(_ plan: CleanupPlan) throws {
+        let uniqueNames = Set(plan.entries.map(\.name))
+        let validPaths = plan.isXcode
+            ? validXcodeSource(plan.source) && uniqueNames.allSatisfy(validXcodeName)
+            : plan.source == source && uniqueNames.allSatisfy(validName)
+        guard validPaths, !plan.entries.isEmpty, plan.entries.count <= 128,
+              uniqueNames.count == plan.entries.count else {
+            throw CleanupError(L("清理记录的路径或项目不符合当前规则。"))
+        }
+    }
+
+    private func withSource<T>(_ plan: CleanupPlan, _ work: (Int32, () -> Bool) throws -> T) throws -> T {
+        let cache = try openDirectory(plan.source)
+        defer { close(cache) }
+        let info = CleanupIdentity(try directoryInfo(cache, privateDirectory: false))
+        guard info.sameObject(as: plan.directory) else { throw CleanupError(L("缓存目录自预览以来已更换，已停止本批。")) }
+        if let workspace = plan.xcodeWorkspace {
+            guard XcodeBuildArtifacts.verifiedWorkspace(for: plan.source) == workspace else {
+                throw CleanupError(L("Xcode 工程归属已变更，请重新核对。"))
+            }
+            guard try !xcodeIsBusy() else {
+                throw CleanupError(L("请先退出 Xcode 并结束命令行构建，再操作这一批。"))
+            }
+            return try work(cache) { self.directoryIsCurrent(cache, at: plan.source) }
+        }
+        try verifyCacheTag()
+        return try checkLock(cache) { lock in
+            guard cacheIsCurrent(cache, lock) else { throw CleanupError(L("Gradle 缓存路径或锁文件已更换。")) }
+            return try work(cache) { self.cacheIsCurrent(cache, lock) }
+        }
+    }
+
+    private func validXcodeSource(_ url: URL) -> Bool {
+        guard let root = xcodeRoot, url.isFileURL else { return false }
+        let path = url.pathComponents
+        let base = root.pathComponents
+        return path.count == base.count + 3 && path.starts(with: base)
+            && validRelativeComponent(path[base.count])
+            && path.suffix(2).elementsEqual(["Build", "Intermediates.noindex"])
+    }
+
+    private func validXcodeName(_ path: String) -> Bool {
+        let parts = path.components(separatedBy: "/")
+        guard parts.count <= 32, parts.allSatisfy(validRelativeComponent),
+              let name = parts.last, name.utf8.count <= 240 else { return false }
+        return ["o", "swiftmodule", "swiftdeps", "pcm"].contains((name as NSString).pathExtension.lowercased())
+    }
+
+    private func validRelativeComponent(_ value: String) -> Bool {
+        !value.isEmpty && !value.hasPrefix(".") && !value.utf8.contains(0)
+            && !["git", "xcarchive", "dsym", "p12", "mobileprovision", "keystore"]
+                .contains((value as NSString).pathExtension.lowercased())
+    }
+
+    private static func isXcodeRunning() throws -> Bool {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/ps")
+        process.arguments = ["-x", "-o", "comm="]
+        process.standardOutput = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let running = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).map {
+            ($0.trimmingCharacters(in: .whitespaces) as NSString).lastPathComponent
+        }
+        guard process.terminationStatus == 0, !running.isEmpty else {
+            throw CleanupError(L("无法核对正在运行的 Xcode 构建。"))
+        }
+        return !Set(running).isDisjoint(with: ["Xcode", "xcodebuild", "XCBBuildService", "SWBBuildService"])
+    }
+
+    private func verifyCacheTag() throws {
+        let parent = try openDirectory(source.deletingLastPathComponent())
+        defer { close(parent) }
+        _ = try directoryInfo(parent, privateDirectory: false)
+        let fd = try openRegular(parent, "CACHEDIR.TAG", write: false)
+        defer { close(fd) }
+        guard readPrefix(fd, length: tag.count) == tag else { throw CleanupError(L("无法确认 Gradle 的缓存目录标记。")) }
+    }
+
+    private func checkLock<T>(_ directory: Int32, _ work: (Int32) throws -> T) throws -> T {
+        let descriptor = try openRegular(directory, lockName, write: true)
+        defer { close(descriptor) }
+        guard readPrefix(descriptor, length: 1) == [3] else { throw CleanupError(L("Gradle 缓存锁格式未受支持。")) }
+        // Gradle's Java FileChannel locks its state region starting at byte zero.
+        var lock = flock(l_start: 0, l_len: 1, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+        guard fcntl(descriptor, F_SETLK, &lock) == 0 else {
+            if errno == EACCES || errno == EAGAIN { throw CleanupError(L("Gradle 正在使用构建缓存，结束构建后再试。")) }
+            throw failure(L("检查 Gradle 缓存锁"))
+        }
+        return try work(descriptor)
+    }
+
+    private func cacheIsCurrent(_ directory: Int32, _ lock: Int32) -> Bool {
+        directoryIsCurrent(directory, at: source) && currentObject(lock, under: directory, name: lockName)
+    }
+
+    private func directoryIsCurrent(_ directory: Int32, at url: URL) -> Bool {
+        guard let current = try? openDirectory(url) else { return false }
+        defer { close(current) }
+        return sameDescriptor(directory, current)
+    }
+
+    private func sameDescriptor(_ first: Int32, _ second: Int32) -> Bool {
+        var a = stat()
+        var b = stat()
+        return fstat(first, &a) == 0 && fstat(second, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino
+    }
+
+    private func currentObject(_ descriptor: Int32, under directory: Int32, name: String) -> Bool {
+        var a = stat()
+        var b = stat()
+        return fstat(descriptor, &a) == 0 && fstatat(directory, name, &b, AT_SYMLINK_NOFOLLOW) == 0
+            && a.st_dev == b.st_dev && a.st_ino == b.st_ino
+    }
+
+    private func validName(_ name: String) -> Bool {
+        let bytes = name.utf8
+        return (bytes.count == 32 || bytes.count == 64) && bytes.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    private func archive(_ directory: Int32, _ name: String, minimumAge: TimeInterval = 0) throws -> CleanupIdentity {
+        let descriptor = try openRegular(directory, name, write: false)
+        defer { close(descriptor) }
+        return try archive(descriptor, minimumAge: minimumAge)
+    }
+
+    private func archive(_ descriptor: Int32, minimumAge: TimeInterval) throws -> CleanupIdentity {
+        let info = try regularInfo(descriptor)
+        guard info.st_size > 18, Date().timeIntervalSince1970 - Double(info.st_mtimespec.tv_sec) >= minimumAge,
+              hasGradleArchiveHeader(descriptor, size: info.st_size) else {
+            throw CleanupError(L("文件尚未达到清理条件。"))
+        }
+        return CleanupIdentity(info)
+    }
+
+    private func batchName(_ entry: CleanupEntry, index: Int, plan: CleanupPlan) -> String {
+        plan.isXcode ? "\(index)-\((entry.name as NSString).lastPathComponent)" : entry.name
+    }
+
+    private func checkedFile(_ directory: Int32, _ name: String, isXcode: Bool) throws -> CleanupIdentity {
+        let descriptor = try openRegular(directory, name, write: false)
+        defer { close(descriptor) }
+        return try checkedFile(descriptor, originalName: name, isXcode: isXcode)
+    }
+
+    private func checkedFile(_ descriptor: Int32, originalName: String, isXcode: Bool,
+                             minimumAge: TimeInterval = 0) throws -> CleanupIdentity {
+        guard isXcode else { return try archive(descriptor, minimumAge: minimumAge) }
+        let info = try regularInfo(descriptor)
+        guard info.st_flags & UInt32(SF_DATALESS) == 0,
+              XcodeBuildArtifacts.compilerHeader(descriptor, extension: (originalName as NSString).pathExtension.lowercased()) else {
+            throw CleanupError(L("文件头与 Xcode 编译产物格式不符。"))
+        }
+        return CleanupIdentity(info)
+    }
+
+    private func withParent<T>(_ path: String, in directory: Int32, _ work: (Int32, String) throws -> T) throws -> T {
+        let parts = path.components(separatedBy: "/")
+        if parts.count == 1 { return try work(directory, parts[0]) }
+        let device = try directoryInfo(directory, privateDirectory: false).st_dev
+        var parent = dup(directory)
+        guard parent >= 0 else { throw failure(L("打开编译文件目录")) }
+        defer { close(parent) }
+        for component in parts.dropLast() {
+            let child = try childDirectory(parent, component)
+            close(parent)
+            parent = child
+            guard try directoryInfo(parent, privateDirectory: false).st_dev == device else {
+                throw CleanupError(L("编译文件目录跨磁盘。"))
+            }
+        }
+        return try work(parent, parts[parts.count - 1])
+    }
+
+    private func parentIsCurrent(_ parent: Int32, for path: String, in directory: Int32) -> Bool {
+        (try? withParent(path, in: directory) { current, _ in sameDescriptor(parent, current) }) == true
+    }
+
+    private func sourceEntry(_ path: String, in directory: Int32, isXcode: Bool) throws -> CleanupIdentity {
+        try withParent(path, in: directory) { parent, name in
+            try checkedFile(parent, name, isXcode: isXcode)
+        }
+    }
+
+    private func hasGradleArchiveHeader(_ fd: Int32, size: Int64) -> Bool {
+        var input = readPrefix(fd, length: Int(min(size, 4096)))
+        guard input.starts(with: [0x1f, 0x8b, 8]) else { return false }
+        var stream = z_stream()
+        guard inflateInit2_(&stream, 31, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return false }
+        defer { inflateEnd(&stream) }
+        var header = [UInt8](repeating: 0, count: 512)
+        let status = input.withUnsafeMutableBufferPointer { input in
+            header.withUnsafeMutableBufferPointer { output in
+                stream.next_in = input.baseAddress
+                stream.avail_in = UInt32(input.count)
+                stream.next_out = output.baseAddress
+                stream.avail_out = UInt32(output.count)
+                return inflate(&stream, Z_NO_FLUSH)
+            }
+        }
+        guard status == Z_OK || status == Z_STREAM_END, stream.total_out == 512,
+              header[257..<262].elementsEqual("ustar".utf8) else { return false }
+        let name = String(decoding: header.prefix(100).prefix { $0 != 0 }, as: UTF8.self)
+        return ["METADATA", "./METADATA", "./PaxHeaders.X/METADATA"].contains(name)
+    }
+
+    private func readPrefix(_ descriptor: Int32, length: Int) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: length)
+        return pread(descriptor, &bytes, length, 0) == length ? bytes : []
+    }
+
+    private func move(_ name: String, from: Int32, to: Int32, as destination: String? = nil) -> Bool {
+        renameatx_np(from, name, to, destination ?? name, UInt32(RENAME_EXCL)) == 0
+    }
+
+    private func openDirectory(_ url: URL) throws -> Int32 {
+        let components = url.pathComponents
+        guard components.first == "/" else { throw CleanupError(L("目录必须使用绝对路径。")) }
+        var current = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard current >= 0 else { throw failure(L("打开根目录")) }
+        for component in components.dropFirst() {
+            guard component != "." && component != ".." else {
+                close(current)
+                throw CleanupError(L("目录包含无法验证的路径层级。"))
+            }
+            do {
+                let child = try childDirectory(current, component)
+                close(current)
+                current = child
+            } catch {
+                close(current)
+                throw error
+            }
+        }
+        return current
+    }
+
+    private func childDirectory(_ parent: Int32, _ name: String) throws -> Int32 {
+        let descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw failure(L("打开目录 %@", String(describing: name))) }
+        return descriptor
+    }
+
+    private func directoryInfo(_ fd: Int32, privateDirectory: Bool) throws -> stat {
+        var info = stat()
+        let unsafePermissions = privateDirectory ? 0o077 : 0o022
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), Int(info.st_mode) & unsafePermissions == 0 else {
+            throw CleanupError(L("目录所有者或权限不符合清理要求。"))
+        }
+        return info
+    }
+
+    private func openRegular(_ parent: Int32, _ name: String, write: Bool) throws -> Int32 {
+        var named = stat()
+        guard fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+              named.st_mode & S_IFMT == S_IFREG, named.st_flags & UInt32(SF_DATALESS) == 0 else {
+            throw CleanupError(L("文件类型或本地状态不符合清理要求。"))
+        }
+        let descriptor = openat(parent, name, (write ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw failure(L("打开文件 %@", String(describing: name))) }
+        do {
+            let opened = try regularInfo(descriptor)
+            guard opened.st_dev == named.st_dev, opened.st_ino == named.st_ino else {
+                throw CleanupError(L("打开文件时身份发生变化。"))
+            }
+            return descriptor
+        } catch {
+            close(descriptor)
+            throw error
+        }
+    }
+
+    private func regularInfo(_ descriptor: Int32) throws -> stat {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o7022 == 0, info.st_nlink == 1, info.st_uid == geteuid(),
+              info.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND | SF_RESTRICTED) == 0 else {
+            throw CleanupError(L("文件类型、归属或保护状态不符合清理要求。"))
+        }
+        return info
+    }
+
+    private func names(in descriptor: Int32) throws -> [String] {
+        let copy = try childDirectory(descriptor, ".")
+        guard let stream = fdopendir(copy) else {
+            close(copy)
+            throw failure(L("读取目录"))
+        }
+        defer { closedir(stream) }
+        var result = [String]()
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                if errno != 0 { throw failure(L("读取目录")) }
+                return result
+            }
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: entry.pointee.d_name) { String(decoding: $0.prefix(length), as: UTF8.self) }
+            if name != "." && name != ".." { result.append(name) }
+        }
+    }
+
+    private func openJournal() throws -> Int32 {
+        let support = journal.deletingLastPathComponent().deletingLastPathComponent()
+        let parent = try openDirectory(support)
+        defer { close(parent) }
+        _ = try directoryInfo(parent, privateDirectory: false)
+        let app = journal.deletingLastPathComponent().lastPathComponent
+        let glade = try createPrivateDirectory(app, under: parent)
+        defer { close(glade) }
+        return try createPrivateDirectory(journal.lastPathComponent, under: glade)
+    }
+
+    private func createPrivateDirectory(_ name: String, under parent: Int32) throws -> Int32 {
+        if mkdirat(parent, name, 0o700) != 0 && errno != EEXIST { throw failure(L("建立清理记录目录")) }
+        let directory = try childDirectory(parent, name)
+        do {
+            _ = try directoryInfo(directory, privateDirectory: true)
+            return directory
+        } catch {
+            close(directory)
+            throw error
+        }
+    }
+
+    private func writeJournal<T: Encodable>(_ value: T, name: String, in directory: Int32,
+                                            replacing: Bool = false) throws {
+        let data = try JSONEncoder().encode(value)
+        let temporary = ".writing-" + UUID().uuidString
+        let descriptor = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw failure(L("建立批次记录")) }
+        defer {
+            close(descriptor)
+            unlinkat(directory, temporary, 0)
+        }
+        let written = data.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+        guard written == data.count, fsync(descriptor) == 0,
+              renameatx_np(directory, temporary, directory, name, replacing ? 0 : UInt32(RENAME_EXCL)) == 0,
+              fsync(directory) == 0 else { throw failure(L("保存清理记录")) }
+    }
+
+    private func readRecord(_ name: String, in directory: Int32) throws -> Data {
+        let fd = try openRegular(directory, name, write: false)
+        defer { close(fd) }
+        let size = try regularInfo(fd).st_size
+        guard size > 0, size < 1_000_000 else { throw CleanupError(L("清理记录大小无效。")) }
+        let contents = readPrefix(fd, length: Int(size))
+        guard contents.count == Int(size) else { throw failure(L("读取清理记录")) }
+        return Data(contents)
+    }
+
+    private func failure(_ action: String) -> CleanupError {
+        let code = errno
+        return CleanupError(L("%@失败（%@）。", String(describing: action), String(describing: String(cString: strerror(code)))))
+    }
+}

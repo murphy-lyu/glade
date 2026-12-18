@@ -1,0 +1,1189 @@
+import SwiftUI
+import AppKit
+
+struct Panel: View {
+    static let size = NSSize(width: 640, height: 560)
+
+    @ObservedObject var model: ScanModel
+    @ObservedObject var preferences: GladePreferences
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let startsInProject: Bool
+    let showPreferences: (GladePreferences.Page) -> Void
+    let chooseProject: (@escaping (URL) -> Void) -> Void
+    @SwiftUI.State private var expansionOverrides: [String: Bool] = [:]
+    @SwiftUI.State private var scanScrollRequest = false
+    @SwiftUI.State private var showingCleanupHistory = false
+    @SwiftUI.State private var historyScrollRequest = false
+    @SwiftUI.State private var armedPlan: UUID?
+    @SwiftUI.State private var selectedReceiptID: UUID?
+    @SwiftUI.State private var showingDevelopmentCleanup = false
+    @SwiftUI.State private var showingRepositories = false
+    @SwiftUI.State private var showingSessions = false
+    @SwiftUI.State private var showingProject = false
+    @SwiftUI.State private var showingProjectDetail = false
+    @SwiftUI.State private var showingAllProjects = false
+    @SwiftUI.State private var projectFolder = 0
+    @SwiftUI.State private var projectScrollRequest = false
+    @SwiftUI.State private var androidRemovalItem: DevelopmentCleanupItem?
+    @SwiftUI.State private var selectedAndroidID: String?
+
+    private let background = Color(white: 0.12)
+    private let surface = Color(white: 0.16)
+    private let inset = Color(white: 0.08)
+    private let line = Color(white: 0.25)
+    private let primaryText = Color(white: 0.96)
+    private let muted = Color.white.opacity(0.72)
+    private let accent = Color(white: 0.89)
+    private let accentInk = Color(white: 0.14)
+    private enum Section: Hashable { case top, project, history }
+    private var candidates: [Candidate] { model.result?.tools.flatMap(\.candidates) ?? [] }
+    private var candidateBytes: Int64 { candidates.reduce(0) { $0 + $1.bytes } }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header.padding(.bottom, 11)
+            rule
+            overviewPage
+            rule
+            footer.padding(.top, 11)
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 16)
+        .frame(width: Self.size.width, height: Self.size.height)
+        .foregroundStyle(primaryText)
+        .tint(accent)
+        .background {
+            RoundedRectangle(cornerRadius: 15)
+                .fill(background)
+                .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(line, lineWidth: 1) }
+        }
+        .preferredColorScheme(.dark)
+        .scrollIndicators(.hidden)
+        .onAppear { if startsInProject { showingProject = true; showingProjectDetail = true } }
+        .task { if model.result == nil && model.error == nil { model.scan() } }
+        .onChange(of: model.cleanupPlan?.id) { plan in if plan != nil { selectedAndroidID = nil } }
+        .alert(L("卸载此 Android 系统镜像？"), isPresented: Binding(
+            get: { androidRemovalItem != nil }, set: { if !$0 { androidRemovalItem = nil } }
+        ), presenting: androidRemovalItem) { item in
+            Button(L("卸载系统镜像"), role: .destructive) { model.removeAndroidImage(item) }
+            Button(L("取消"), role: .cancel) {}
+        } message: { item in
+            Text(item.title + "\n" + item.path + "\n\n" + L("Glade 会重新核对 AVD 引用。恢复副本会保留，暂不会释放全部空间。"))
+        }
+    }
+
+    private var overviewPage: some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                VStack(spacing: 0) {
+                    if model.running {
+                        diskScanCard.padding(.vertical, 12)
+                    } else if let result = model.result {
+                        disk(result)
+                        rule
+                        storage(result)
+                        inventory(result)
+                        if let plan = model.cleanupPlan { cleanupDetails(plan) }
+                    }
+                    if let message = model.cleanupMessage {
+                        Text(message).font(.system(size: 12)).foregroundStyle(muted)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
+                    }
+                    if let error = model.error {
+                        Text(error).font(.system(size: 12)).foregroundStyle(muted)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
+                    }
+                    developmentCleanupSection
+                    rule
+                    projectSection.id(Section.project)
+                    protected
+                    rule
+                    historySection.id(Section.history)
+                }
+                .padding(.horizontal, 1)
+                .id(Section.top)
+            }
+            .onChange(of: scanScrollRequest) { _ in scroll.scrollTo(Section.top, anchor: .top) }
+            .onChange(of: projectScrollRequest) { _ in scroll.scrollTo(Section.project, anchor: .top) }
+            .onChange(of: projectFolder) { _ in scroll.scrollTo(Section.project, anchor: .top) }
+            .onChange(of: historyScrollRequest) { _ in scroll.scrollTo(Section.history, anchor: .top) }
+            .onChange(of: model.cleanupHistoryRunning) { loading in
+                if !loading && showingCleanupHistory { scroll.scrollTo(Section.history, anchor: .top) }
+            }
+        }
+    }
+
+    private var diskScanCard: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 14) {
+                Image(systemName: "internaldrive")
+                    .font(.system(size: 25, weight: .medium))
+                    .foregroundStyle(muted)
+                    .frame(width: 30)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L("正在盘点磁盘占用"))
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(L("读取磁盘容量、Xcode 和 Gradle 的占用"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(muted)
+                }
+            }
+            DiskScanIndicator(reduceMotion: reduceMotion)
+                .frame(height: 3)
+                .accessibilityHidden(true)
+            Label(L("只读扫描"), systemImage: "lock")
+                .font(.system(size: 11)).foregroundStyle(muted)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background { cardSurface }
+    }
+
+    private var developmentCleanupSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                showingDevelopmentCleanup.toggle()
+                if showingDevelopmentCleanup && model.developmentItems == nil {
+                    model.scanDevelopmentCleanup()
+                }
+            } label: {
+                sectionLabel(L("开发产物与模拟器"), icon: "shippingbox", expanded: showingDevelopmentCleanup)
+            }.buttonStyle(.plain)
+                .accessibilityValue(showingDevelopmentCleanup ? L("已展开") : L("已收起"))
+
+            if showingDevelopmentCleanup {
+                VStack(alignment: .leading, spacing: 12) {
+                    if model.developmentLoading {
+                        Text(L("正在读取编译产物、运行时及系统镜像…")).foregroundStyle(muted)
+                    } else if let error = model.developmentError {
+                        Text(error).foregroundStyle(muted)
+                    } else if let items = model.developmentItems {
+                        Text(L("模拟器设备数据始终保留")).foregroundStyle(muted)
+                        ForEach(DevelopmentCleanupKind.allCases, id: \.self) { kind in
+                            let group = items.filter { $0.kind == kind }
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(kind.title).font(.system(size: 13, weight: .semibold))
+                                if group.isEmpty {
+                                    Text(L("未发现条目")).foregroundStyle(muted)
+                                } else {
+                                    ForEach(group) { developmentCleanupRow($0) }
+                                }
+                            }
+                        }
+                    }
+                    if !model.developmentLoading {
+                        compactAction(L("刷新开发产物"), icon: "arrow.clockwise") { model.scanDevelopmentCleanup() }
+                    }
+                }
+                .font(.system(size: 12))
+                .padding(.horizontal, 8).padding(.bottom, 10)
+            }
+        }
+    }
+
+    private func developmentCleanupRow(_ item: DevelopmentCleanupItem) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            developmentCleanupDisclosure(item)
+            if item.xcodePreview != nil {
+                checkBox(label: L("选择 %@ 编译产物", String(describing: item.title)),
+                         checked: model.cleanupPlan?.isXcode == true && model.cleanupPlan?.source.path == item.path,
+                         disabled: model.running || model.cleanupRunning || model.developmentLoading) {
+                    model.toggleXcodeCleanup(item)
+                }
+            } else if canSelectAndroid(item) {
+                checkBox(label: L("选择 Android 系统镜像"), checked: selectedAndroidID == item.id,
+                         disabled: model.running || model.cleanupRunning || model.developmentLoading) {
+                    if selectedAndroidID == item.id { selectedAndroidID = nil }
+                    else { model.clearCleanupSelection(); selectedAndroidID = item.id }
+                }
+            }
+        }.padding(.horizontal, 7).padding(.vertical, 8)
+    }
+
+    private func developmentCleanupDisclosure(_ item: DevelopmentCleanupItem) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.detail)
+                if !item.path.isEmpty {
+                    Text(item.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                }
+                if let preview = item.xcodePreview {
+                    XcodeBuildFileList(preview: preview)
+                } else if item.canPreview && item.kind != .androidImage {
+                    Text(L("清理尚未开放"))
+                }
+                if item.canPreview, let archive = item.androidRecoverySource {
+                    if model.androidRecoveryItem == item.id, let recovery = model.androidRecovery {
+                        Text(L("同修订版恢复归档已核验 · %@", sizeText(recovery.archive.size)))
+                        if AndroidImageRemoval.tools(for: item) == nil {
+                            Text(L("此 SDK 没有可核实的 SDK Manager，镜像保持原位。"))
+                        }
+                        compactAction(L("移除临时归档"), icon: "xmark", enabled: !model.cleanupRunning) { model.discardAndroidRecovery() }
+                    } else if model.androidRecoveryItem == item.id && model.androidRecoveryError == nil {
+                        compactAction(L("取消下载"), icon: "xmark") { model.discardAndroidRecovery() }
+                    } else {
+                        if model.androidRecoveryItem == item.id, let error = model.androidRecoveryError { Text(error) }
+                        compactAction(L("下载并验证恢复归档 · %@", sizeText(archive.size)), icon: "arrow.down.circle") {
+                            model.prepareAndroidRecovery(item)
+                        }
+                    }
+                }
+            }.foregroundStyle(muted).padding(.top, 6)
+        } label: {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title).fontWeight(.medium)
+                    Text(item.recommendation).font(.system(size: 11)).foregroundStyle(muted)
+                }
+                Spacer()
+                if let bytes = item.bytes {
+                    Text(sizeText(bytes)).monospacedDigit().foregroundStyle(muted)
+                }
+            }
+        }
+    }
+
+    private func canSelectAndroid(_ item: DevelopmentCleanupItem) -> Bool {
+        item.canPreview && model.androidRecoveryItem == item.id && model.androidRecovery != nil
+            && AndroidImageRemoval.tools(for: item) != nil
+    }
+
+    private var selectedAndroid: DevelopmentCleanupItem? {
+        model.developmentItems?.first { $0.id == selectedAndroidID && canSelectAndroid($0) }
+    }
+
+    private var projectSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                showingProject.toggle()
+                if showingProject {
+                    model.discoverProjects()
+                    projectScrollRequest.toggle()
+                }
+            } label: {
+                sectionLabel(L("项目占用"), icon: "folder", expanded: showingProject)
+            }.buttonStyle(.plain)
+                .accessibilityValue(showingProject ? L("已展开") : L("已收起"))
+            if showingProject {
+                Group {
+                    if showingProjectDetail {
+                        projectDetail
+                    } else {
+                        projectList
+                    }
+                }
+                .padding(.horizontal, 8).padding(.bottom, 10)
+            }
+        }.padding(.top, 8)
+    }
+
+    private var projectList: some View {
+        let projects = model.suggestedProjects ?? []
+        let rows = showingAllProjects ? projects[...] : projects.prefix(8)
+        return VStack(alignment: .leading, spacing: 0) {
+            if projects.isEmpty && model.discoveringProjects {
+                Text(L("正在查找项目…")).font(.system(size: 12)).foregroundStyle(muted).padding(.vertical, 8)
+            } else if projects.isEmpty {
+                Text(L("常用目录中未发现 Git 项目。")).font(.system(size: 12)).foregroundStyle(muted).padding(.vertical, 8)
+            }
+            ForEach(rows) { project in
+                Button {
+                    startProject(project.root)
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: "folder").frame(width: 16).foregroundStyle(muted)
+                        Text(project.root.lastPathComponent).lineLimit(1)
+                        Spacer()
+                        if let summary = model.suggestedProjectSizes[project.root.standardizedFileURL.path] {
+                            Text((summary.partial ? "≥ " : "") + sizeText(summary.bytes))
+                                .monospacedDigit().foregroundStyle(muted)
+                                .help(summary.partial ? L("快速盘点的下限。点击查看项目明细。") : L("已分配空间"))
+                        }
+                        Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(muted)
+                    }.font(.system(size: 12)).padding(.horizontal, 7).padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .help(project.root.path)
+                rule
+            }
+            if projects.count > 8 && !showingAllProjects {
+                projectListAction(L("显示全部 %@ 个项目", String(describing: projects.count)), icon: "list.bullet") { showingAllProjects = true }
+            }
+            projectListAction(L("浏览其他目录…"), icon: "folder.badge.plus") { chooseProject(startProject) }
+        }
+    }
+
+    private var projectDetail: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                projectListAction(L("所有项目"), icon: "chevron.left") {
+                    if model.projectRunning { model.cancelProject() }
+                    model.discoverProjects()
+                    showingProjectDetail = false
+                    projectScrollRequest.toggle()
+                }
+                Spacer()
+                if !model.projectRunning, let root = model.projectRoot {
+                    projectListAction(L("重新盘点"), icon: "arrow.clockwise") { startProject(root) }
+                }
+            }
+            if let project = model.project {
+                projectContents(project)
+            } else if model.projectRunning {
+                projectLoading
+            } else if let error = model.projectError {
+                Text(error).font(.system(size: 12)).foregroundStyle(muted)
+            }
+        }
+    }
+
+    private func projectListAction(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(muted).padding(.horizontal, 7).padding(.vertical, 8)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private func sectionLabel(_ title: String, icon: String, expanded: Bool) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon).foregroundStyle(muted).frame(width: 25).accessibilityHidden(true)
+            Text(title).font(.system(size: 13, weight: .semibold))
+            Spacer()
+            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                .font(.system(size: 10, weight: .semibold)).foregroundStyle(muted).accessibilityHidden(true)
+        }.padding(.horizontal, 8).padding(.vertical, 12).contentShape(Rectangle())
+    }
+
+    private func compactAction(_ title: String, icon: String, enabled: Bool = true,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.system(size: 12, weight: .medium))
+                .padding(.horizontal, 10).frame(height: 32)
+                .background { cardSurface }
+        }.buttonStyle(.plain).disabled(!enabled).opacity(enabled ? 1 : 0.47)
+    }
+
+    private var projectLoading: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(model.projectRoot?.lastPathComponent ?? L("项目占用"))
+                .font(.system(size: 16, weight: .semibold))
+                .lineLimit(1).truncationMode(.middle)
+            TimelineView(.animation(minimumInterval: 1.0 / 15, paused: reduceMotion)) { context in
+                let phase = context.date.timeIntervalSinceReferenceDate * 2.8
+                VStack(spacing: 0) {
+                    ForEach(Array([116.0, 104.0, 92.0, 80.0].enumerated()), id: \.offset) { index, width in
+                        HStack(spacing: 11) {
+                            RoundedRectangle(cornerRadius: 4).frame(width: 16, height: 10)
+                            Capsule().frame(width: width, height: 7)
+                            Spacer()
+                            Capsule().frame(width: 46, height: 7)
+                        }
+                        .foregroundStyle(line)
+                        .opacity(reduceMotion ? 0.8 : 0.78 + 0.18 * sin(phase - Double(index) * 0.4))
+                        .frame(height: 29)
+                        .padding(.horizontal, 4)
+                    }
+                }.accessibilityHidden(true)
+            }
+            HStack {
+                Text(L("正在读取目录…")).font(.system(size: 12)).foregroundStyle(muted)
+                Spacer()
+                Button(L("取消盘点")) {
+                    model.cancelProject()
+                }.buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .background { cardSurface }
+            }
+        }
+    }
+
+    private func projectContents(_ project: ProjectInspection) -> some View {
+        let usage = project.usage
+        let folder = usage.folders[projectFolder]
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                if let parent = folder.parent {
+                    Button {
+                        projectFolder = parent
+                    } label: {
+                        Image(systemName: "arrow.up").padding(3)
+                    }.buttonStyle(.plain).accessibilityLabel(L("上一级"))
+                }
+                Text(folder.url.lastPathComponent).font(.system(size: 16, weight: .semibold))
+                Spacer()
+                Text(sizeText(folder.bytes)).font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(accent)
+            }
+            Text(displayPath(folder.url))
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(muted).textSelection(.enabled)
+            if usage.skipped > 0 || usage.reachedLimit {
+                Text(usage.reachedLimit ? L("已达到扫描上限 · 下方为部分统计") : L("%@ 个条目未计入 · 包含链接或无法读取的条目", String(describing: usage.skipped.formatted())))
+                    .font(.system(size: 11)).foregroundStyle(muted)
+            }
+            rule
+            LazyVStack(spacing: 0) {
+                if projectFolder == 0, let gradle = project.gradle {
+                    projectGradle(gradle, root: folder.url)
+                }
+                ForEach(usage.rows(in: projectFolder)) { row in
+                    if let child = row.folder {
+                        Button {
+                            projectFolder = child
+                        } label: {
+                            projectRow(row)
+                        }.buttonStyle(.plain)
+                            .accessibilityLabel(L("%@，%@，打开目录", String(describing: row.name), String(describing: sizeText(row.bytes))))
+                    } else {
+                        projectRow(row)
+                    }
+                    rule
+                }
+            }
+            Text(L("已分配空间 · 硬链接仅统计一次 · 每层最多显示 30 个最大的文件"))
+                .font(.system(size: 11)).foregroundStyle(muted)
+        }
+    }
+
+    private func projectGradle(_ gradle: GradleProjectUsage, root: URL) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(L("Gradle 缓存"), systemImage: "shippingbox")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text(gradle.homeOverride ?? "scripts/build-local.sh")
+                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(muted)
+            }
+            gradleLocation(L("项目专用 Gradle Home"), gradle.home)
+            gradleLocation(gradle.projectCache.url.path.hasPrefix(root.path + "/") ? L("项目内缓存") : L("项目配置的缓存"), gradle.projectCache)
+            if let shared = gradle.sharedDependencies {
+                rule
+                gradleLocation(gradle.usesGlobalDependencyCache ? L("全局只读依赖") : L("共享只读依赖"), shared)
+                Text(L("供构建读取 · 项目范围外的依赖容量单独显示"))
+                    .font(.system(size: 11)).foregroundStyle(muted)
+            }
+        }.padding(10)
+            .background(surface, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.vertical, 7)
+    }
+
+    private func gradleLocation(_ title: String, _ location: GradleProjectUsage.Location) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title).fontWeight(.semibold)
+                Spacer()
+                if let bytes = location.bytes {
+                    Text(sizeText(bytes)).foregroundStyle(accent).monospacedDigit()
+                }
+                if let note = location.note {
+                    Text(note).foregroundStyle(muted)
+                }
+            }.font(.system(size: 12))
+            Text(displayPath(location.url)).font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(muted).textSelection(.enabled)
+        }
+    }
+
+    private func projectRow(_ row: ProjectUsage.Row) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: row.folder == nil ? "doc" : "folder").frame(width: 16)
+            Text(row.name).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            Text(sizeText(row.bytes)).monospacedDigit()
+            Image(systemName: "chevron.right").opacity(row.folder == nil ? 0 : 1)
+        }.font(.system(size: 12)).padding(.horizontal, 7).padding(.vertical, 7)
+            .contentShape(Rectangle())
+    }
+
+    private func startProject(_ url: URL) {
+        guard !model.projectRunning else { return }
+        showingProjectDetail = true
+        projectFolder = 0
+        model.scanProject(url)
+    }
+
+    private var rule: some View { Rectangle().fill(line).frame(height: 1) }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Glade").font(.system(size: 23, weight: .bold))
+                Text(L("开发项目与缓存占用"))
+                    .font(.system(size: 12)).foregroundStyle(muted)
+            }
+            Spacer(minLength: 10)
+            protectionBadge(L("Git 仓库"), icon: "point.3.connected.trianglepath.dotted")
+            protectionBadge(L("AI 会话"), icon: "sparkle")
+            Menu {
+                Button(L("清理记录")) {
+                    if !showingCleanupHistory { openCleanupHistory() }
+                    historyScrollRequest.toggle()
+                }.disabled(model.cleanupRunning)
+                Divider()
+                Button(L("设置…")) { showPreferences(.general) }.keyboardShortcut(",")
+                Button(L("关于 Glade")) { showPreferences(.about) }
+                Divider()
+                Button(L("退出Glade")) { NSApp.terminate(nil) }.keyboardShortcut("q")
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(primaryText)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden)
+                .frame(width: 36, height: 36)
+                .background {
+                    RoundedRectangle(cornerRadius: 8).fill(surface)
+                        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(muted.opacity(0.35)) }
+                }
+                .help(L("更多操作"))
+                .accessibilityLabel(L("更多操作"))
+        }
+    }
+
+    private func protectionBadge(_ title: String, icon: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon).font(.system(size: 18)).foregroundStyle(accent).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.system(size: 11, weight: .semibold))
+                Label(L("受保护"), systemImage: "lock").font(.system(size: 9)).foregroundStyle(muted)
+            }
+        }.padding(.horizontal, 7).frame(height: 36)
+            .background { cardSurface }
+    }
+
+    private var cardSurface: some View {
+        RoundedRectangle(cornerRadius: 8).fill(surface)
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(line) }
+    }
+
+    private func disk(_ result: ScanResult) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: "internaldrive").font(.system(size: 31, weight: .regular)).foregroundStyle(muted)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(result.volumeName).font(.system(size: 18, weight: .semibold)).lineLimit(1)
+                Text(L("总容量 %@ · 可用 %@ (%@)", String(describing: sizeText(result.capacity)), String(describing: sizeText(result.free)), String(describing: percentage(result.free, of: result.capacity))))
+                    .font(.system(size: 13)).foregroundStyle(muted)
+            }
+            Spacer()
+            Rectangle().fill(line).frame(width: 1, height: 42)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(L("待核对的文件大小")).font(.system(size: 11)).foregroundStyle(muted)
+                Text(sizeText(candidateBytes)).font(.system(size: 27, weight: .bold)).foregroundStyle(accent)
+                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+            }.frame(width: 181, alignment: .leading)
+        }.padding(.vertical, 10)
+    }
+
+    private func storage(_ result: ScanResult) -> some View {
+        let used = max(0, result.capacity - result.free)
+        let fraction = result.capacity > 0 ? min(1, Double(used) / Double(result.capacity)) : 0
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L("存储使用")).font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Text(L("已用 %@ / %@", String(describing: sizeText(used)), String(describing: sizeText(result.capacity)))).font(.system(size: 12)).foregroundStyle(muted)
+            }
+            GeometryReader { bounds in
+                HStack(spacing: 1) {
+                    accent.opacity(0.72)
+                        .frame(width: min(bounds.size.width - 1, bounds.size.width * fraction))
+                    inset
+                }
+            }.frame(height: 17).clipShape(Capsule())
+                .overlay { Capsule().strokeBorder(line) }
+                .accessibilityLabel(L("磁盘已用 %@", String(describing: percentage(used, of: result.capacity))))
+            HStack(spacing: 28) {
+                legend(L("已用 %@ (%@)", String(describing: sizeText(used)), String(describing: percentage(used, of: result.capacity))), color: accent.opacity(0.72))
+                legend(L("可用 %@ (%@)", String(describing: sizeText(result.free)), String(describing: percentage(result.free, of: result.capacity))), color: inset)
+            }
+        }.padding(.vertical, 10)
+    }
+
+    private func legend(_ label: String, color: Color) -> some View {
+        HStack(spacing: 6) {
+            RoundedRectangle(cornerRadius: 3).fill(color)
+                .overlay { RoundedRectangle(cornerRadius: 3).strokeBorder(line) }
+                .frame(width: 10, height: 10)
+            Text(label).font(.system(size: 11)).foregroundStyle(muted)
+        }
+    }
+
+    private func inventory(_ result: ScanResult) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(L("项目")); Spacer()
+                Text(L("扫描结果")).frame(width: 94)
+                Text(L("候选占用")).frame(width: 94)
+                Color.clear.frame(width: 20)
+            }.font(.system(size: 11)).foregroundStyle(muted).padding(.horizontal, 12)
+                .frame(height: 25)
+                .background(surface, in: RoundedRectangle(cornerRadius: 6))
+            ForEach(result.tools, id: \.name) { tool in
+                toolRow(tool)
+            }
+        }
+    }
+
+    private func isExpanded(_ tool: ToolResult) -> Bool {
+        expansionOverrides[tool.name] ?? !tool.candidates.isEmpty
+    }
+
+    private func isSelected(_ item: Candidate) -> Bool { model.selected.contains(item.id) }
+
+    private func toolRow(_ tool: ToolResult) -> some View {
+        let expanded = isExpanded(tool)
+        let total = tool.candidates.reduce(0) { $0 + $1.bytes }
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    expansionOverrides[tool.name] = !expanded
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold)).frame(width: 11)
+                        toolIcon(tool.name)
+                        Text(tool.name).font(.system(size: 15, weight: .semibold))
+                        Spacer(minLength: 4)
+                        Text(tool.available == 0 ? L("未找到目录") : tool.bytes == 0 && tool.candidates.isEmpty ? L("无候选") : sizeText(tool.bytes))
+                            .font(.system(size: 12)).frame(width: 94)
+                        Text(total == 0 ? "—" : sizeText(total)).font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background(total > 0 ? surface : .clear, in: RoundedRectangle(cornerRadius: 5))
+                            .frame(width: 94)
+                    }.frame(height: 31).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel(L("%@ 路径详情", String(describing: tool.name)))
+                    .accessibilityValue(expanded ? L("已展开") : L("已收起"))
+                checkBox(label: L("选择 %@ 候选", String(describing: tool.name)),
+                         checked: !tool.candidates.isEmpty && tool.candidates.allSatisfy(isSelected),
+                         disabled: tool.candidates.isEmpty || model.running || model.cleanupRunning) {
+                    model.toggleCleanupSelection(tool.candidates)
+                }
+            }.padding(.horizontal, 8)
+            rule
+            if expanded {
+                if tool.candidates.isEmpty {
+                    if let root = tool.roots.first {
+                        Text(root.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                            .foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                    }
+                } else {
+                    ForEach(tool.candidates) { candidate in
+                        candidateRow(candidate, showCheckbox: tool.candidates.count > 1).padding(.top, 4)
+                    }
+                }
+                if tool.issues > 0 {
+                    Text(L("%@ 处未计入或无法核实", String(describing: tool.issues))).font(.system(size: 11))
+                        .foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
+    private static let xcodeIcon: NSImage? = {
+        let workspace = NSWorkspace.shared
+        guard let url = workspace.urlForApplication(withBundleIdentifier: "com.apple.dt.Xcode") else { return nil }
+        return workspace.icon(forFile: url.path)
+    }()
+
+    private static let gradleIcon: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "GradleIcon", withExtension: "png") else { return nil }
+        return NSImage(contentsOf: url)
+    }()
+
+    private func toolIcon(_ tool: String) -> some View {
+        let toolImage: NSImage?
+        switch tool {
+        case "Xcode": toolImage = Self.xcodeIcon
+        case "Gradle": toolImage = Self.gradleIcon
+        default: toolImage = nil
+        }
+
+        return Group {
+            if let icon = toolImage {
+                Image(nsImage: icon)
+                    .renderingMode(.original)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(tool == "Gradle" ? 2 : 0)
+            } else {
+                Image(systemName: tool == "Xcode" ? "hammer.fill" : "shippingbox.fill")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(muted)
+            }
+        }
+        .frame(width: 23, height: 23)
+        .accessibilityHidden(true)
+    }
+
+    private func checkBox(label: String, checked: Bool, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 4).fill(checked ? accent : .clear)
+                RoundedRectangle(cornerRadius: 4).strokeBorder(checked ? accent.opacity(0.42) : muted.opacity(0.52))
+                if checked { Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(accentInk) }
+            }.frame(width: 16, height: 16).frame(width: 22, height: 25).contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(disabled)
+            .opacity(disabled ? 0.35 : 1)
+            .accessibilityLabel(label).accessibilityValue(checked ? L("已选") : L("未选"))
+    }
+
+    private func candidateRow(_ item: Candidate, showCheckbox: Bool = false) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "square.stack.3d.up")
+                .font(.system(size: 18)).foregroundStyle(muted).frame(width: 22)
+                .padding(.top, 3).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 10) {
+                    Text(item.url.lastPathComponent).font(.system(size: 13, weight: .semibold))
+                    Spacer(minLength: 8)
+                    Text(L("%@ 个文件", String(describing: item.files.formatted()))).font(.system(size: 11)).foregroundStyle(muted)
+                        .monospacedDigit().fixedSize()
+                    candidateActions(item, showCheckbox: showCheckbox)
+                }
+                Text(displayPath(item.url)).font(.system(size: 10)).foregroundStyle(muted)
+                    .textSelection(.enabled).help(item.url.path)
+                Text(item.impact).font(.system(size: 11)).foregroundStyle(muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .background { cardSurface }
+    }
+
+    private func candidateActions(_ item: Candidate, showCheckbox: Bool) -> some View {
+        HStack(spacing: 3) {
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([item.url])
+            } label: {
+                Image(systemName: "folder").font(.system(size: 11)).frame(width: 20, height: 23)
+            }.buttonStyle(.plain).help(L("在访达中显示")).accessibilityLabel(L("在访达中显示"))
+            if showCheckbox {
+                checkBox(label: L("选择 %@", String(describing: item.url.lastPathComponent)), checked: isSelected(item), disabled: model.running || model.cleanupRunning) {
+                    model.toggleCleanupSelection([item])
+                }
+            }
+        }.fixedSize()
+    }
+
+    private var protected: some View {
+        VStack(spacing: 0) {
+            rule.padding(.top, 10)
+            Button {
+                showingRepositories.toggle()
+                if showingRepositories { model.loadRepositories() }
+            } label: {
+                protectedRow(L("Git 仓库"), detail: L("保留代码仓库、提交记录与分支"),
+                             symbol: "point.3.connected.trianglepath.dotted", color: muted,
+                             expanded: showingRepositories)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+                .accessibilityValue(showingRepositories ? L("已展开") : L("已收起"))
+            if showingRepositories { repositories }
+            rule
+            if let sessions = model.result?.protectedSessions {
+                Button {
+                    showingSessions.toggle()
+                } label: {
+                    protectedRow(L("AI 会话"), detail: L("保留对话历史、生成内容与上下文"),
+                                 symbol: "sparkle", color: accent, expanded: showingSessions)
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityValue(showingSessions ? L("已展开") : L("已收起"))
+                if showingSessions {
+                    ForEach(sessions, id: \.name) { session in
+                        sessionRow(session)
+                    }
+                }
+            } else {
+                protectedRow(L("AI 会话"), detail: L("保留对话历史、生成内容与上下文"),
+                             symbol: "sparkle", color: accent)
+            }
+        }
+    }
+
+    private var repositories: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if model.repositoriesLoading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L("正在查找 Git 仓库…"))
+                }
+            } else if model.repositories.isEmpty {
+                Text(L("常用项目目录中没有发现 Git 仓库。"))
+            }
+            ForEach(model.repositories) { repository in
+                Button {
+                    showingProject = true
+                    startProject(repository.root)
+                    projectScrollRequest.toggle()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(repository.root.lastPathComponent).fontWeight(.semibold)
+                            Text(displayPath(repository.root)).font(.system(size: 11, design: .monospaced))
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                            .accessibilityHidden(true)
+                    }.padding(.vertical, 3).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            if model.repositoriesLimited {
+                Text(L("已达到本次查找范围。可从「项目占用」打开其他仓库。"))
+            }
+        }.font(.system(size: 12)).foregroundStyle(muted)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 45).padding(.trailing, 8).padding(.bottom, 10)
+    }
+
+    private func sessionRow(_ session: ProtectedUsage) -> some View {
+        let status = session.files > 0
+            ? L("%@ · %@ 个文件", String(describing: sizeText(session.bytes)), String(describing: session.files))
+            : session.issues > 0 ? L("未能完整盘点") : L("未发现会话文件")
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(session.name).fontWeight(.semibold)
+                Spacer()
+                Text(status)
+            }.font(.system(size: 12))
+            Text(displayPath(session.root)).font(.system(size: 11, design: .monospaced))
+                .textSelection(.enabled)
+            if session.issues > 0 && session.files > 0 {
+                Text(L("部分条目未计入")).font(.system(size: 11))
+            }
+        }.foregroundStyle(muted)
+            .padding(.vertical, 6)
+            .padding(.leading, 45)
+            .padding(.trailing, 8)
+    }
+
+    private func protectedRow(_ title: String, detail: String, symbol: String, color: Color,
+                              expanded: Bool? = nil) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol).font(.system(size: 19, weight: .medium))
+                .foregroundStyle(color).frame(width: 25).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 7) {
+                    Text(title).font(.system(size: 13, weight: .semibold))
+                    Text(L("受保护")).font(.system(size: 9)).foregroundStyle(accent)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(accent.opacity(0.15), in: Capsule())
+                }
+                Text(detail).font(.system(size: 11)).foregroundStyle(muted)
+            }
+            Spacer()
+            if let expanded {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(muted)
+                    .accessibilityHidden(true)
+            }
+        }.padding(.horizontal, 8).padding(.vertical, 12)
+    }
+
+    private func cleanupDetails(_ plan: CleanupPlan) -> some View {
+        DisclosureGroup(L("清理明细 · %@ 项 · %@", String(describing: plan.entries.count), String(describing: sizeText(plan.bytes)))) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(displayPath(plan.source))
+                    .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                Text(L("可从清理记录恢复。清空废纸篓后才会释放空间。"))
+                if plan.isXcode {
+                    Text(L("请先退出 Xcode 并结束命令行构建。下次构建会重新生成这些文件。"))
+                }
+                if plan.eligibleCount > plan.entries.count {
+                    Text(L("本批为 %@ 个符合条件的文件中占用最大的 %@ 个。", String(describing: plan.eligibleCount.formatted()), String(describing: plan.entries.count)))
+                }
+                ForEach(plan.entries) { entry in
+                    HStack {
+                        Text(entry.name).lineLimit(1).truncationMode(.middle)
+                            .font(.system(size: 10, design: .monospaced))
+                        Spacer()
+                        Text(sizeText(entry.identity.allocated)).monospacedDigit()
+                    }
+                }
+            }.foregroundStyle(muted).padding(.top, 8)
+        }
+        .font(.system(size: 12))
+        .padding(12)
+        .background { cardSurface }
+        .padding(.top, 8)
+        .id(plan.id)
+    }
+
+    private var restorableReceipts: [CleanupReceipt] {
+        model.cleanupReceipts.filter { $0.remaining > 0 }
+    }
+
+    private var activeReceipt: CleanupReceipt? {
+        if restorableReceipts.count == 1 { return restorableReceipts.first }
+        return restorableReceipts.first { $0.id == selectedReceiptID }
+    }
+
+    private func openCleanupHistory() {
+        showingCleanupHistory = true
+        selectedReceiptID = nil
+        model.loadCleanupReceipts()
+    }
+
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if showingCleanupHistory { showingCleanupHistory = false }
+                else { openCleanupHistory() }
+            } label: {
+                sectionLabel(L("清理记录"), icon: "clock.arrow.circlepath", expanded: showingCleanupHistory)
+            }.buttonStyle(.plain)
+                .disabled(model.cleanupRunning)
+                .accessibilityValue(showingCleanupHistory ? L("已展开") : L("已收起"))
+            if showingCleanupHistory {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        compactAction(L("刷新记录"), icon: "arrow.clockwise", enabled: !model.cleanupRunning) {
+                            model.loadCleanupReceipts()
+                        }
+                        if let receipt = activeReceipt {
+                            compactAction(L("恢复 %@ 项", String(describing: receipt.remaining)), icon: "arrow.uturn.backward",
+                                          enabled: !model.running && !model.cleanupRunning) {
+                                model.restoreCleanup(receipt)
+                            }
+                        }
+                    }
+                    if model.cleanupHistoryRunning {
+                        Text(L("正在处理清理记录…")).foregroundStyle(muted)
+                    }
+                    if let message = model.cleanupHistoryMessage {
+                        Text(message).foregroundStyle(muted).textSelection(.enabled)
+                    }
+                    if model.cleanupReceipts.isEmpty && model.androidReceipts.isEmpty && !model.cleanupHistoryRunning && model.cleanupHistoryMessage == nil {
+                        Text(L("暂无清理记录。")).foregroundStyle(muted)
+                    }
+                    if restorableReceipts.count > 1 && activeReceipt == nil {
+                        Text(L("选择要恢复的批次。")).foregroundStyle(muted)
+                    }
+                    ForEach(model.androidReceipts) { receipt in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(receipt.item.title).fontWeight(.semibold)
+                            Text(receipt.item.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                            if receipt.restored {
+                                Text(L("已原位恢复 Android 系统镜像。"))
+                            } else if receipt.canRestore {
+                                compactAction(L("恢复 Android 系统镜像"), icon: "arrow.uturn.backward",
+                                              enabled: !model.running && !model.cleanupRunning) { model.restoreAndroidImage(receipt) }
+                            } else {
+                                Text(L("恢复位置已有内容，恢复副本已保留。"))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10).background(surface, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    ForEach(model.cleanupReceipts) { receipt in
+                        if receipt.remaining > 0 && restorableReceipts.count > 1 {
+                            Button {
+                                selectedReceiptID = receipt.id
+                            } label: {
+                                cleanupReceiptRow(receipt)
+                            }.buttonStyle(.plain)
+                                .disabled(model.cleanupRunning)
+                                .accessibilityAddTraits(activeReceipt?.id == receipt.id ? .isSelected : [])
+                        } else {
+                            cleanupReceiptRow(receipt)
+                        }
+                    }
+                }
+                .font(.system(size: 12)).padding(.horizontal, 8).padding(.bottom, 10)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func cleanupReceiptRow(_ receipt: CleanupReceipt) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(receipt.plan.created, format: .dateTime.month().day().hour().minute())
+                .fontWeight(.semibold)
+            if receipt.restored > 0 {
+                Text(L("已恢复 %@ 项", String(describing: receipt.restored)))
+                    .fontWeight(.semibold)
+                if receipt.remaining > 0 {
+                    Text(L("仍可恢复 %@ 项 · %@", String(describing: receipt.remaining), String(describing: sizeText(receipt.remainingBytes))))
+                        .foregroundStyle(muted)
+                } else if let moved = receipt.moved, moved > receipt.restored {
+                    Text(L("本批曾移动 %@ 项 · 其余文件不可恢复", String(describing: moved)))
+                        .foregroundStyle(muted)
+                }
+            } else if let moved = receipt.moved, receipt.remaining == 0 {
+                Text(L("本批曾移动 %@ 项 · 没有可恢复的文件", String(describing: moved)))
+            } else if let moved = receipt.moved {
+                Text(L("本批移动 %@ 项 · %@ · 可恢复 %@ 项 · %@", String(describing: moved), String(describing: receipt.location ?? L("无可见批次")), String(describing: receipt.remaining), String(describing: sizeText(receipt.remainingBytes))))
+            } else {
+                Text(L("批次未完成 · 当前可恢复 %@ 项 · %@", String(describing: receipt.remaining), String(describing: sizeText(receipt.remainingBytes))))
+            }
+            if receipt.unexpected > 0 {
+                Text(L("废纸篓中有 %@ 项身份不一致，请手动核对批次 %@。", String(describing: receipt.unexpected), String(describing: receipt.plan.trashName)))
+            }
+            Text(displayPath(receipt.plan.source)).font(.system(size: 11, design: .monospaced))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(surface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            if activeReceipt?.id == receipt.id {
+                RoundedRectangle(cornerRadius: 8).strokeBorder(accent, lineWidth: 1)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
+            footerSummary
+            Spacer(minLength: 10)
+            Rectangle().fill(line).frame(width: 1, height: 34).padding(.trailing, 10)
+            footerAction
+        }
+        .frame(minHeight: 38)
+        .task(id: model.cleanupPlan?.id) {
+            guard let planID = model.cleanupPlan?.id else { return }
+            // Keep a second click on the scan button from activating the new trash action.
+            do { try await Task.sleep(nanoseconds: UInt64(NSEvent.doubleClickInterval * 1_000_000_000)) }
+            catch { return }
+            armedPlan = planID
+        }
+    }
+
+    private enum FooterAction {
+        case scan, rescan, cancelScan, review, move, history, trash, android
+
+        var label: (title: String, icon: String) {
+            switch self {
+            case .scan: return (L("扫描"), "arrow.clockwise")
+            case .rescan: return (L("重新扫描"), "arrow.clockwise")
+            case .cancelScan: return (L("取消扫描"), "xmark")
+            case .review: return (L("核对中…"), "arrow.clockwise")
+            case .move: return (L("清理中…"), "trash")
+            case .history: return (L("处理中…"), "arrow.clockwise")
+            case .trash: return (L("移到废纸篓"), "trash")
+            case .android: return (L("卸载系统镜像…"), "externaldrive.badge.minus")
+            }
+        }
+    }
+
+    private var currentFooterAction: FooterAction {
+        if model.running { return .cancelScan }
+        if model.cleanupMoving { return .move }
+        if model.cleanupHistoryRunning { return .history }
+        if model.cleanupRunning { return .review }
+        if selectedAndroid != nil { return .android }
+        if model.cleanupPlan != nil { return .trash }
+        if model.result != nil || model.error != nil || model.cleanupMessage != nil { return .rescan }
+        return .scan
+    }
+
+    private var footerAction: some View {
+        let action = currentFooterAction
+        let label = action.label
+        let available: Bool
+        switch action {
+        case .review, .move, .history: available = false
+        case .trash: available = armedPlan != nil && armedPlan == model.cleanupPlan?.id
+        case .android: available = !model.developmentLoading
+        case .scan, .rescan, .cancelScan: available = true
+        }
+
+        return Button(role: action == .trash || action == .android ? .destructive : nil) {
+            if let event = NSApp.currentEvent {
+                if event.type == .keyDown && event.isARepeat { return }
+                if action == .cancelScan, event.type == .leftMouseUp, event.clickCount > 1 { return }
+            }
+            switch action {
+            case .scan, .rescan:
+                scanScrollRequest.toggle()
+                model.scan()
+            case .cancelScan:
+                model.cancel()
+            case .trash:
+                model.performCleanup()
+            case .android:
+                androidRemovalItem = selectedAndroid
+            case .review, .move, .history:
+                break
+            }
+        } label: {
+            HStack(spacing: 9) {
+                Text(label.title)
+                Image(systemName: label.icon).font(.system(size: 14, weight: .semibold))
+                    .accessibilityHidden(true)
+            }.font(.system(size: 16, weight: .semibold)).foregroundStyle(accentInk)
+                .frame(width: 205, height: 38)
+                .background(accent, in: RoundedRectangle(cornerRadius: 8))
+        }.buttonStyle(.plain).disabled(!available).opacity(available ? 1 : 0.47)
+            .accessibilityIdentifier("disk-primary-action")
+    }
+
+    private var footerSummary: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "cylinder").font(.system(size: 24)).foregroundStyle(muted)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                if let image = selectedAndroid {
+                    Text(image.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    Text(L("Android 系统镜像")).font(.system(size: 11)).foregroundStyle(muted)
+                } else if let plan = model.cleanupPlan {
+                    Text(L("%@ 项 · %@", String(describing: plan.entries.count), String(describing: sizeText(plan.bytes))))
+                        .font(.system(size: 16, weight: .semibold)).monospacedDigit()
+                    Text(L("%@ · 可从清理记录恢复", String(describing: plan.title))).font(.system(size: 11)).foregroundStyle(muted)
+                } else if let message = model.cleanupMessage {
+                    Text(message).font(.system(size: 13, weight: .medium))
+                        .lineLimit(2).help(message)
+                } else if model.running {
+                    Text(L("正在扫描…")).font(.system(size: 13, weight: .medium)).foregroundStyle(muted)
+                } else if !model.chosen.isEmpty && !model.hasExecutableSelection {
+                    Text(L("所选项目仅供查看")).font(.system(size: 13, weight: .medium)).foregroundStyle(muted)
+                } else if !model.running && !model.cleanupRunning {
+                    Text(model.error ?? (candidates.isEmpty ? L("当前没有可清理的文件") : L("未选择要清理的文件")))
+                        .font(.system(size: 13, weight: .medium)).foregroundStyle(muted)
+                }
+            }
+        }.frame(minHeight: 34, alignment: .leading)
+    }
+
+    private func displayPath(_ url: URL) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return url.path.hasPrefix(home + "/") ? "~" + url.path.dropFirst(home.count) : url.path
+    }
+
+    private func percentage(_ bytes: Int64, of capacity: Int64) -> String {
+        guard capacity > 0 else { return "—" }
+        return (Double(bytes) / Double(capacity)).formatted(.percent.precision(.fractionLength(1)))
+    }
+}
+
+private struct XcodeBuildFileList: View {
+    let preview: XcodeBuildPreview
+    @State private var visibleCount = 12
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(preview.files.prefix(visibleCount)) { file in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        Text(file.relativePath).font(.system(size: 11, design: .monospaced))
+                            .lineLimit(1).truncationMode(.middle).help(file.relativePath)
+                        Spacer(minLength: 0)
+                        Text(sizeText(file.bytes)).monospacedDigit()
+                    }
+                }
+                if visibleCount < preview.files.count {
+                    Button(L("显示更多文件")) { visibleCount += 12 }.buttonStyle(.plain)
+                }
+            }.padding(.top, 6)
+        } label: {
+            Text(L("编译文件（%@）· %@", String(describing: preview.files.count), String(describing: sizeText(preview.bytes))))
+        }
+    }
+}

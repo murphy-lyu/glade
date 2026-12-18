@@ -1,0 +1,15 @@
+# Glade
+
+Glade 是一款 macOS 菜单栏工具，用于查看开发项目和构建缓存占用，并清理符合条件的可重建文件。受保护区域可查看 Codex 和 Gemini CLI 会话文件的已分配空间。
+
+- 构建并验证应用签名与配置：`/bin/bash build.sh`
+- 本机试用：打开 `Build/Glade.app`
+- 在指定外接屏幕调试：`open -g -n Build/Glade.app --args --debug-display="显示器名称"`
+- 菜单栏面板的「项目占用」会发现常用开发目录里的 Git 项目，点项目或目录查看下一层。列表可补查其他目录。读到受支持的 Gradle 构建声明时，项目根会单列 Gradle Home、项目内缓存和共享只读依赖。
+- 默认 Gradle Home 下 `~/.gradle/caches/build-cache-1` 内经过检查的构建缓存文件，以及符合条件的 Xcode 编译中间文件，可通过底栏主按钮移入 macOS 废纸篓。清理记录可原位恢复，已有同名文件时会跳过。清空废纸篓后无法恢复。Gradle 项目内缓存与共享依赖仅供查看。
+- 命令行项目盘点：`Build/Glade.app/Contents/MacOS/Glade --project-usage "/path/to/project" "子目录名"`，可省略子目录。
+- 「开发产物与模拟器」显示 Xcode 编译产物、Apple 模拟器运行时和 Android 系统镜像的保留建议。符合条件的 Xcode 编译文件可勾选后使用底栏主按钮移到废纸篓，并从清理记录恢复。Apple 运行时仅供盘点，模拟器设备数据始终保留。命令 `Build/Glade.app/Contents/MacOS/Glade --development-cleanup` 只读取清单。
+- Android 镜像没有已知 AVD 引用且安装内容与官方同修订版归档一致时，可以先准备恢复归档。仅当所属 SDK 有可核实的 SDK Manager，才可勾选并通过底栏独立确认卸载。卸载前先保存并验证持久恢复副本，之后可从「清理记录」恢复，不覆盖新安装的同名镜像。保留恢复副本期间不会释放全部占用。
+- Apple 运行时盘点检查默认设备集、已知的 Xcode 预览与测试设备集。通过环境变量 `GLADE_SIMULATOR_DEVICE_SETS` 可额外提供现有自定义设备集的绝对路径，多个路径用换行分隔。路径或设备集清单无法核实时，相关运行时继续保留。
+- 命令行只读扫描：`Build/Glade.app/Contents/MacOS/Glade --scan`
+- 「更多操作 → 设置」提供 Dock 图标、登录启动和界面语言选项。登录启动初始关闭，语言默认跟随系统。「关于 Glade」显示版本。
