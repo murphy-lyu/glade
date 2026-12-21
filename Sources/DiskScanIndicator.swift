@@ -9,6 +9,7 @@ struct DiskScanIndicator: NSViewRepresentable {
 
     func updateNSView(_ view: ScanIndicatorView, context: Context) {
         view.reduceMotion = reduceMotion
+        view.dark = context.environment.colorScheme == .dark
     }
 }
 
@@ -16,6 +17,11 @@ final class ScanIndicatorView: NSView {
     private let highlight = CALayer()
     private let animationKey = "scan-position"
     private var lastBounds = CGRect.zero
+    var dark = true {
+        didSet {
+            if oldValue != dark { updateColors() }
+        }
+    }
     var reduceMotion = false {
         didSet {
             if oldValue != reduceMotion {
@@ -28,9 +34,17 @@ final class ScanIndicatorView: NSView {
     init() {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = CGColor(gray: 1, alpha: 0.09)
-        highlight.backgroundColor = CGColor(gray: 1, alpha: 0.67)
         layer?.addSublayer(highlight)
+        updateColors()
+    }
+
+    private func updateColors() {
+        let gray: CGFloat = dark ? 1 : 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.backgroundColor = CGColor(gray: gray, alpha: dark ? 0.09 : 0.14)
+        highlight.backgroundColor = CGColor(gray: gray, alpha: dark ? 0.67 : 0.63)
+        CATransaction.commit()
     }
 
     @available(*, unavailable)

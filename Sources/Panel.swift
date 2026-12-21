@@ -1,6 +1,18 @@
 import SwiftUI
 import AppKit
 
+private struct PanelBackdrop: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .popover
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+}
+
 struct Panel: View {
     static let size = NSSize(width: 640, height: 560)
 
@@ -28,14 +40,17 @@ struct Panel: View {
     @SwiftUI.State private var androidRemovalItem: DevelopmentCleanupItem?
     @SwiftUI.State private var selectedAndroidID: String?
 
-    private let background = Color(white: 0.12)
-    private let surface = Color(white: 0.16)
-    private let inset = Color(white: 0.08)
-    private let line = Color(white: 0.25)
-    private let primaryText = Color(white: 0.96)
-    private let muted = Color.white.opacity(0.72)
-    private let accent = Color(white: 0.89)
-    private let accentInk = Color(white: 0.14)
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    private var dark: Bool { scheme == .dark }
+    private var background: Color { Color(white: dark ? 0.115 : 0.965) }
+    private var surface: Color { dark ? .white.opacity(0.055) : .black.opacity(0.035) }
+    private var inset: Color { dark ? .black.opacity(0.22) : .black.opacity(0.05) }
+    private var line: Color { dark ? .white.opacity(0.115) : .black.opacity(0.105) }
+    private var primaryText: Color { Color(white: dark ? 0.965 : 0.14) }
+    private var muted: Color { Color(white: dark ? 0.72 : 0.34) }
+    private var accent: Color { Color(white: dark ? 0.89 : 0.23) }
+    private var accentInk: Color { Color(white: dark ? 0.14 : 0.98) }
     private let toolCardSpacing: CGFloat = 8
     private enum Section: Hashable { case top, development, project }
     private let toolSizeWidth: CGFloat = 94
@@ -64,11 +79,16 @@ struct Panel: View {
         .foregroundStyle(primaryText)
         .tint(accent)
         .background {
-            RoundedRectangle(cornerRadius: 15)
-                .fill(background)
-                .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(line, lineWidth: 1) }
+            let outline = RoundedRectangle(cornerRadius: 15)
+            ZStack {
+                if !reduceTransparency {
+                    PanelBackdrop()
+                }
+                outline.fill(background.opacity(reduceTransparency ? 1 : (dark ? 0.63 : 0.61)))
+            }
+            .clipShape(outline)
+            .overlay { outline.strokeBorder(line, lineWidth: 1) }
         }
-        .preferredColorScheme(.dark)
         .scrollIndicators(.hidden)
         .onAppear { if startsInProject { showingProject = true; showingProjectDetail = true } }
         .task { if model.result == nil && model.error == nil { model.scan() } }

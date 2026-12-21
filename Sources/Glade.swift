@@ -299,6 +299,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         }
         let host = makeHost()
         host.sizingOptions = []
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.contentViewController = host
         window.setContentSize(Panel.size)
         window.isReleasedWhenClosed = false
