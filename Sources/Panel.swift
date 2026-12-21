@@ -369,12 +369,12 @@ struct Panel: View {
         }.padding(.horizontal, 8).padding(.vertical, 12).contentShape(Rectangle())
     }
 
-    private func compactAction(_ title: String, icon: String, enabled: Bool = true,
+    private func compactAction(_ title: String, icon: String, enabled: Bool = true, height: CGFloat = 32,
                                action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .font(.system(size: 12, weight: .medium))
-                .padding(.horizontal, 10).frame(height: 32)
+                .padding(.horizontal, 10).frame(height: height)
                 .background { cardSurface }
         }.buttonStyle(.plain).disabled(!enabled).opacity(enabled ? 1 : 0.47)
     }
@@ -659,7 +659,8 @@ struct Panel: View {
                     .accessibilityValue(expanded ? L("已展开") : L("已收起"))
                 Group {
                     if tool.name == "Xcode" {
-                        compactAction(L("查看可清理项"), icon: "arrow.right", action: reviewXcode)
+                        compactAction(L("查看可清理项"), icon: "arrow.right", height: 24, action: reviewXcode)
+                            .padding(.vertical, 6)
                             .accessibilityHint(L("开发产物与模拟器"))
                     } else if let candidate {
                         HStack(spacing: 8) {
