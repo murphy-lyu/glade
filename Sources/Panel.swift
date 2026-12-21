@@ -25,6 +25,7 @@ struct Panel: View {
     @SwiftUI.State private var expansionOverrides: [String: Bool] = [:]
     @SwiftUI.State private var scanScrollRequest = false
     @SwiftUI.State private var showingCleanupHistory = false
+    @SwiftUI.State private var showReviewProgress = false
     @SwiftUI.State private var expandedCleanupPlan: UUID?
     @SwiftUI.State private var selectedReceiptID: UUID?
     @SwiftUI.State private var showingDevelopmentCleanup = false
@@ -1125,26 +1126,10 @@ struct Panel: View {
         return .scan
     }
 
-    @ViewBuilder
     private var footerAction: some View {
         let action = currentFooterAction
-        if action == .review {
-            HStack(spacing: 9) {
-                ProgressView().controlSize(.small).tint(muted)
-                    .accessibilityHidden(true)
-                Text(action.label.title)
-            }
-            .font(.system(size: 16, weight: .semibold))
-            .foregroundStyle(primaryText)
-            .frame(width: 205, height: 38)
-            .background { cardSurface }
-        } else {
-            footerButton(action)
-        }
-    }
-
-    private func footerButton(_ action: FooterAction) -> some View {
-        let label = action.label
+        let reviewing = action == .review
+        let label = (reviewing ? FooterAction.trash : action).label
         let available: Bool
         switch action {
         case .review, .move, .history: available = false
@@ -1180,8 +1165,17 @@ struct Panel: View {
             }.font(.system(size: 16, weight: .semibold)).foregroundStyle(accentInk)
                 .frame(width: 205, height: 38)
                 .background(accent, in: RoundedRectangle(cornerRadius: 8))
-        }.buttonStyle(.plain).disabled(!available).opacity(available ? 1 : 0.47)
+        }.buttonStyle(.plain).disabled(!available).opacity(available || reviewing ? 1 : 0.47)
+            .accessibilityLabel(reviewing ? action.label.title : label.title)
             .accessibilityIdentifier("disk-primary-action")
+            .task(id: reviewing) {
+                showReviewProgress = false
+                guard reviewing else { return }
+                // Show feedback for slower checks without changing the action button.
+                do { try await Task.sleep(nanoseconds: 300_000_000) }
+                catch { return }
+                showReviewProgress = true
+            }
     }
 
     private var footerSummary: some View {
@@ -1204,6 +1198,11 @@ struct Panel: View {
                         .lineLimit(2).help(message)
                 } else if model.running {
                     Text(L("正在扫描…")).font(.system(size: 13, weight: .medium)).foregroundStyle(muted)
+                } else if currentFooterAction == .review && showReviewProgress {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small).tint(muted).accessibilityHidden(true)
+                        Text(L("核对中…")).font(.system(size: 13, weight: .medium))
+                    }.foregroundStyle(muted)
                 } else if !model.running && !model.cleanupRunning {
                     Text(model.error ?? L("未选择要清理的文件"))
                         .font(.system(size: 13, weight: .medium)).foregroundStyle(muted)
