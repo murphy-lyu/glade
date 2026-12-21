@@ -313,3 +313,8 @@
 "可核查：已检查的设备集无引用，已超过 %@ 天未用。仍须确认同一构建可重新下载，移除入口未开放。" = "Review: No references in checked device sets and unused for over %@ days. Exact build downloads still need verification, so removal is unavailable.";
 "Apple 索引列有同一构建和架构 · %@ · 完整下载待验证" = "Apple lists the exact build and architecture · %@ · Full download unverified";
 "保留：Apple 索引未能确认同一构建与架构。" = "Keep: The Apple index did not confirm the exact build and architecture.";
+"仅供查看" = "Read-only";
+"查看可清理项" = "Review build files";
+"没有可清理的缓存" = "No cleanable caches";
+"暂无法核实可清理的缓存" = "Couldn’t verify caches";
+"清理" = "Cleanup";

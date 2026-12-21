@@ -563,21 +563,18 @@ final class ScanModel: ObservableObject {
 
     func cancelProject() { projectTask?.cancel() }
 
-    var chosen: [Candidate] { result?.tools.flatMap(\.candidates).filter { selected.contains($0.id) } ?? [] }
+    private var hasExecutableSelection: Bool { cleanupPlan?.isXcode == true || !selected.isEmpty }
 
-    var hasExecutableSelection: Bool { cleanupPlan?.isXcode == true || chosen.contains(where: isCleanupSource) }
-
-    private func isCleanupSource(_ candidate: Candidate) -> Bool {
+    func isCleanupSource(_ candidate: Candidate) -> Bool {
         candidate.url.standardizedFileURL.path == cleanup.source.standardizedFileURL.path
     }
 
-    func toggleCleanupSelection(_ candidates: [Candidate]) {
-        guard !running, !cleanupRunning, !candidates.isEmpty else { return }
+    func toggleCleanupSelection(_ candidate: Candidate) {
+        guard !running, !cleanupRunning, isCleanupSource(candidate) else { return }
         if cleanupPlan?.isXcode == true { cleanupPlan = nil }
-        let ids = Set(candidates.map(\.id))
-        if ids.isSubset(of: selected) { selected.subtract(ids) }
-        else { selected.formUnion(ids) }
-        if !hasExecutableSelection || cleanupPlan == nil { prepareCleanup() }
+        if selected.contains(candidate.id) { selected.removeAll() }
+        else { selected = [candidate.id] }
+        prepareCleanup()
     }
 
     func toggleXcodeCleanup(_ item: DevelopmentCleanupItem) {
@@ -714,7 +711,7 @@ final class ScanModel: ObservableObject {
                 if !preservingCleanupMessages,
                    let candidate = scanned.tools.lazy.flatMap(\.candidates).first(where: isCleanupSource) {
                     running = false
-                    toggleCleanupSelection([candidate])
+                    toggleCleanupSelection(candidate)
                 }
             } catch is CancellationError {
                 error = L("扫描已取消")

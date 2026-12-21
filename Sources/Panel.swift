@@ -17,6 +17,7 @@ struct Panel: View {
     @SwiftUI.State private var expandedCleanupPlan: UUID?
     @SwiftUI.State private var selectedReceiptID: UUID?
     @SwiftUI.State private var showingDevelopmentCleanup = false
+    @SwiftUI.State private var developmentScrollRequest = false
     @SwiftUI.State private var showingRepositories = false
     @SwiftUI.State private var showingSessions = false
     @SwiftUI.State private var showingProject = false
@@ -36,9 +37,12 @@ struct Panel: View {
     private let accent = Color(white: 0.89)
     private let accentInk = Color(white: 0.14)
     private let toolCardSpacing: CGFloat = 8
-    private enum Section: Hashable { case top, project }
-    private var candidates: [Candidate] { model.result?.tools.flatMap(\.candidates) ?? [] }
-    private var candidateBytes: Int64 { candidates.reduce(0) { $0 + $1.bytes } }
+    private enum Section: Hashable { case top, development, project }
+    private let toolSizeWidth: CGFloat = 94
+    private let toolCleanupWidth: CGFloat = 164
+    private var candidateBytes: Int64 {
+        model.result?.tools.flatMap(\.candidates).filter(model.isCleanupSource).reduce(0) { $0 + $1.bytes } ?? 0
+    }
 
     var body: some View {
         ZStack {
@@ -89,7 +93,10 @@ struct Panel: View {
                         disk(result)
                         rule
                         storage(result)
-                        inventory(result)
+                        inventory(result) {
+                            setDevelopmentCleanupExpanded(true)
+                            developmentScrollRequest.toggle()
+                        }
                         if let plan = model.cleanupPlan { cleanupDetails(plan) }
                     }
                     if let message = model.cleanupMessage {
@@ -101,7 +108,7 @@ struct Panel: View {
                         Text(error).font(.system(size: 12)).foregroundStyle(muted)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
                     }
-                    developmentCleanupSection
+                    developmentCleanupSection.id(Section.development)
                     rule
                     projectSection.id(Section.project)
                     protected
@@ -110,6 +117,7 @@ struct Panel: View {
                 .id(Section.top)
             }
             .onChange(of: scanScrollRequest) { _ in scroll.scrollTo(Section.top, anchor: .top) }
+            .onChange(of: developmentScrollRequest) { _ in scroll.scrollTo(Section.development, anchor: .top) }
             .onChange(of: projectScrollRequest) { _ in scroll.scrollTo(Section.project, anchor: .top) }
             .onChange(of: projectFolder) { _ in scroll.scrollTo(Section.project, anchor: .top) }
         }
@@ -142,13 +150,15 @@ struct Panel: View {
         .background { cardSurface }
     }
 
+    private func setDevelopmentCleanupExpanded(_ expanded: Bool) {
+        showingDevelopmentCleanup = expanded
+        if expanded && model.developmentItems == nil { model.scanDevelopmentCleanup() }
+    }
+
     private var developmentCleanupSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                showingDevelopmentCleanup.toggle()
-                if showingDevelopmentCleanup && model.developmentItems == nil {
-                    model.scanDevelopmentCleanup()
-                }
+                setDevelopmentCleanupExpanded(!showingDevelopmentCleanup)
             } label: {
                 sectionLabel(L("开发产物与模拟器"), icon: "shippingbox", expanded: showingDevelopmentCleanup)
             }.buttonStyle(.plain)
@@ -612,31 +622,24 @@ struct Panel: View {
         }
     }
 
-    private func inventory(_ result: ScanResult) -> some View {
+    private func inventory(_ result: ScanResult, reviewXcode: @escaping () -> Void) -> some View {
         VStack(spacing: 0) {
             HStack {
                 Text(L("项目")); Spacer()
-                Text(L("扫描结果")).frame(width: 94)
-                Text(L("候选占用")).frame(width: 94)
-                Color.clear.frame(width: 20)
-            }.font(.system(size: 11)).foregroundStyle(muted).padding(.horizontal, 12)
+                Text(L("扫描结果")).frame(width: toolSizeWidth)
+                Text(L("清理")).frame(width: toolCleanupWidth)
+            }.font(.system(size: 11)).foregroundStyle(muted).padding(.horizontal, 8)
                 .frame(height: 25)
                 .background(surface, in: RoundedRectangle(cornerRadius: 6))
             ForEach(result.tools, id: \.name) { tool in
-                toolRow(tool)
+                toolRow(tool, reviewXcode: reviewXcode)
             }
         }
     }
 
-    private func isExpanded(_ tool: ToolResult) -> Bool {
-        expansionOverrides[tool.name] ?? !tool.candidates.isEmpty
-    }
-
-    private func isSelected(_ item: Candidate) -> Bool { model.selected.contains(item.id) }
-
-    private func toolRow(_ tool: ToolResult) -> some View {
-        let expanded = isExpanded(tool)
-        let total = tool.candidates.reduce(0) { $0 + $1.bytes }
+    private func toolRow(_ tool: ToolResult, reviewXcode: @escaping () -> Void) -> some View {
+        let candidate = tool.candidates.first(where: model.isCleanupSource)
+        let expanded = expansionOverrides[tool.name] ?? (candidate != nil)
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button {
@@ -648,21 +651,31 @@ struct Panel: View {
                         toolIcon(tool.name)
                         Text(tool.name).font(.system(size: 15, weight: .semibold))
                         Spacer(minLength: 4)
-                        Text(tool.available == 0 ? L("未找到目录") : tool.bytes == 0 && tool.candidates.isEmpty ? L("无候选") : sizeText(tool.bytes))
-                            .font(.system(size: 12)).frame(width: 94)
-                        Text(total == 0 ? "—" : sizeText(total)).font(.system(size: 12, weight: .medium))
-                            .padding(.horizontal, 7).padding(.vertical, 3)
-                            .background(total > 0 ? surface : .clear, in: RoundedRectangle(cornerRadius: 5))
-                            .frame(width: 94)
+                        Text(tool.available == 0 ? L("未找到目录") : sizeText(tool.bytes))
+                            .font(.system(size: 12)).frame(width: toolSizeWidth)
                     }.frame(height: 31).contentShape(Rectangle())
                 }.buttonStyle(.plain)
                     .accessibilityLabel(L("%@ 路径详情", String(describing: tool.name)))
                     .accessibilityValue(expanded ? L("已展开") : L("已收起"))
-                checkBox(label: L("选择 %@ 候选", String(describing: tool.name)),
-                         checked: !tool.candidates.isEmpty && tool.candidates.allSatisfy(isSelected),
-                         disabled: tool.candidates.isEmpty || model.running || model.cleanupRunning) {
-                    model.toggleCleanupSelection(tool.candidates)
+                Group {
+                    if tool.name == "Xcode" {
+                        compactAction(L("查看可清理项"), icon: "arrow.right", action: reviewXcode)
+                            .accessibilityHint(L("开发产物与模拟器"))
+                    } else if let candidate {
+                        HStack(spacing: 8) {
+                            Text(sizeText(candidate.bytes)).font(.system(size: 12, weight: .medium))
+                            checkBox(label: L("选择 %@ 候选", String(describing: tool.name)),
+                                     checked: model.selected.contains(candidate.id),
+                                     disabled: model.running || model.cleanupRunning) {
+                                model.toggleCleanupSelection(candidate)
+                            }
+                        }
+                    } else {
+                        Text(tool.issues == 0 ? L("没有可清理的缓存") : L("暂无法核实可清理的缓存"))
+                            .font(.system(size: 12)).foregroundStyle(muted)
+                    }
                 }
+                .frame(width: toolCleanupWidth)
             }.padding(.horizontal, 8)
             rule
             if expanded {
@@ -673,7 +686,7 @@ struct Panel: View {
                     }
                 } else {
                     ForEach(tool.candidates) { candidate in
-                        candidateRow(candidate, showCheckbox: tool.candidates.count > 1).padding(.top, toolCardSpacing)
+                        candidateRow(candidate).padding(.top, toolCardSpacing)
                     }
                 }
                 if tool.issues > 0 {
@@ -732,7 +745,7 @@ struct Panel: View {
             .accessibilityLabel(label).accessibilityValue(checked ? L("已选") : L("未选"))
     }
 
-    private func candidateRow(_ item: Candidate, showCheckbox: Bool = false) -> some View {
+    private func candidateRow(_ item: Candidate) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "square.stack.3d.up")
                 .font(.system(size: 18)).foregroundStyle(muted).frame(width: 22)
@@ -743,31 +756,20 @@ struct Panel: View {
                     Spacer(minLength: 8)
                     Text(L("%@ 个文件", String(describing: item.files.formatted()))).font(.system(size: 11)).foregroundStyle(muted)
                         .monospacedDigit().fixedSize()
-                    candidateActions(item, showCheckbox: showCheckbox)
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([item.url])
+                    } label: {
+                        Image(systemName: "folder").font(.system(size: 11)).frame(width: 20, height: 23)
+                    }.buttonStyle(.plain).help(L("在访达中显示")).accessibilityLabel(L("在访达中显示"))
                 }
                 Text(displayPath(item.url)).font(.system(size: 10)).foregroundStyle(muted)
                     .textSelection(.enabled).help(item.url.path)
-                Text(item.impact).font(.system(size: 11)).foregroundStyle(muted)
+                Text(model.isCleanupSource(item) ? item.impact : L("仅供查看")).font(.system(size: 11)).foregroundStyle(muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12).padding(.vertical, 10)
             .background { cardSurface }
-    }
-
-    private func candidateActions(_ item: Candidate, showCheckbox: Bool) -> some View {
-        HStack(spacing: 3) {
-            Button {
-                NSWorkspace.shared.activateFileViewerSelecting([item.url])
-            } label: {
-                Image(systemName: "folder").font(.system(size: 11)).frame(width: 20, height: 23)
-            }.buttonStyle(.plain).help(L("在访达中显示")).accessibilityLabel(L("在访达中显示"))
-            if showCheckbox {
-                checkBox(label: L("选择 %@", String(describing: item.url.lastPathComponent)), checked: isSelected(item), disabled: model.running || model.cleanupRunning) {
-                    model.toggleCleanupSelection([item])
-                }
-            }
-        }.fixedSize()
     }
 
     private var protected: some View {
@@ -1167,10 +1169,8 @@ struct Panel: View {
                         .lineLimit(2).help(message)
                 } else if model.running {
                     Text(L("正在扫描…")).font(.system(size: 13, weight: .medium)).foregroundStyle(muted)
-                } else if !model.chosen.isEmpty && !model.hasExecutableSelection {
-                    Text(L("所选项目仅供查看")).font(.system(size: 13, weight: .medium)).foregroundStyle(muted)
                 } else if !model.running && !model.cleanupRunning {
-                    Text(model.error ?? (candidates.isEmpty ? L("当前没有可清理的文件") : L("未选择要清理的文件")))
+                    Text(model.error ?? L("未选择要清理的文件"))
                         .font(.system(size: 13, weight: .medium)).foregroundStyle(muted)
                 }
             }
