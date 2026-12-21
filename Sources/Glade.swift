@@ -122,14 +122,16 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item = statusItem
         if let button = statusItem.button {
-            let icon = BroomIcon.makeImage()
-            icon.size = NSSize(width: 17, height: 17)
-            button.image = icon
+            button.image = preferences.menuBarImage
             button.imagePosition = .imageOnly
             button.setAccessibilityLabel("Glade")
             button.toolTip = "Glade"
             button.target = self
             button.action = #selector(togglePanel)
+        }
+        preferences.menuBarIconChanged = { [weak self] in
+            guard let self else { return }
+            self.item?.button?.image = self.preferences.menuBarImage
         }
         popover.behavior = .applicationDefined
         popover.delegate = self

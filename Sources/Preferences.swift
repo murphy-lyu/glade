@@ -10,15 +10,56 @@ final class GladePreferences: ObservableObject {
     @Published private(set) var dockVisible: Bool
     @Published private(set) var loginStatus = SMAppService.mainApp.status
     @Published private(set) var language = GladeLanguage.selected
+    @Published private(set) var menuBarIcon: MenuBarIcon
     @Published var page: Page = .general
     @Published var error: String?
+    var menuBarIconChanged: (() -> Void)?
     let scheduledChecks: ScheduledChecks
     private let dockKey = "showDockIcon"
+    private static let iconKey = "menuBarIconStyle"
+    private static let symbolKey = "menuBarCustomSymbol"
+    private let iconDefaults: UserDefaults
+    private(set) var customMenuBarSymbol: String?
     private var window: NSWindow?
 
-    init(scheduledChecks: ScheduledChecks) {
+    init(scheduledChecks: ScheduledChecks, iconDefaults: UserDefaults = .standard) {
         self.scheduledChecks = scheduledChecks
         dockVisible = UserDefaults.standard.bool(forKey: dockKey)
+        self.iconDefaults = iconDefaults
+        let storedSymbol = iconDefaults.string(forKey: Self.symbolKey)
+        let symbol = MenuBarIcon.symbolImage(named: storedSymbol) == nil ? nil : storedSymbol
+        customMenuBarSymbol = symbol
+        let style = iconDefaults.string(forKey: Self.iconKey).flatMap(MenuBarIcon.init(rawValue:)) ?? .broom
+        menuBarIcon = style == .custom && symbol == nil ? .broom : style
+    }
+
+    var menuBarImage: NSImage { menuBarIcon.image(customSymbol: customMenuBarSymbol) }
+
+    func selectMenuBarIcon(_ icon: MenuBarIcon) {
+        if icon == .custom {
+            guard let window else { return }
+            MenuBarSymbolPicker.present(symbolName: customMenuBarSymbol, parent: window) { [weak self] name in
+                guard let name else { return }
+                self?.applyCustomMenuBarSymbol(name)
+            }
+        } else {
+            applyMenuBarIcon(icon)
+        }
+    }
+
+    @discardableResult
+    func applyCustomMenuBarSymbol(_ name: String) -> Bool {
+        guard MenuBarIcon.symbolImage(named: name) != nil else { return false }
+        customMenuBarSymbol = name
+        iconDefaults.set(name, forKey: Self.symbolKey)
+        applyMenuBarIcon(.custom)
+        return true
+    }
+
+    private func applyMenuBarIcon(_ icon: MenuBarIcon) {
+        menuBarIcon = icon
+        iconDefaults.set(icon.rawValue, forKey: Self.iconKey)
+        menuBarIconChanged?()
     }
 
     func applyDock(_ visible: Bool) {
@@ -156,6 +197,8 @@ private struct PreferencesView: View {
                 settingToggle(L("在 Dock 中隐藏 Glade"), detail: L("隐藏后可从菜单栏打开 Glade"), icon: "dock.rectangle",
                               value: Binding(get: { !preferences.dockVisible },
                                              set: { hidden in preferences.applyDock(!hidden) }))
+                rule.padding(.horizontal, 14)
+                menuBarIconRow
             }
             .background(surface, in: RoundedRectangle(cornerRadius: 10))
             if preferences.loginStatus == .requiresApproval {
@@ -194,6 +237,48 @@ private struct PreferencesView: View {
             .background(surface, in: RoundedRectangle(cornerRadius: 9))
         }
         .padding(.top, 14)
+    }
+
+    private var menuBarIconRow: some View {
+        HStack(spacing: 12) {
+            rowIcon("menubar.rectangle").accessibilityHidden(true)
+            Text(L("菜单栏图标")).font(.system(size: 13, weight: .semibold))
+            Spacer()
+            HStack(spacing: 4) {
+                ForEach(MenuBarIcon.allCases, id: \.self) { icon in
+                    menuBarIconButton(icon)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 45)
+    }
+
+    private func menuBarIconButton(_ icon: MenuBarIcon) -> some View {
+        let selected = icon == preferences.menuBarIcon
+        let symbol = icon == .custom ? preferences.customMenuBarSymbol : nil
+        return Button {
+            preferences.selectMenuBarIcon(icon)
+        } label: {
+            HStack(spacing: 5) {
+                Image(nsImage: icon.image(customSymbol: symbol))
+                    .frame(width: 18, height: 18)
+                if icon == .custom {
+                    Text(icon.title)
+                        .font(.system(size: 12, weight: .medium))
+                        .fixedSize()
+                }
+            }
+            .foregroundStyle(selected ? ink : muted)
+            .padding(.horizontal, icon == .custom ? 9 : 6)
+            .frame(height: 28)
+            .background(selected ? selection : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(symbol.map { "\(icon.title) · \($0)" } ?? icon.title)
+        .accessibilityLabel(icon.title)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     private func settingToggle(_ title: String, detail: String, icon: String, value: Binding<Bool>) -> some View {

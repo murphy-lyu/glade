@@ -10,6 +10,7 @@ xcrun --sdk macosx actool Resources/Glade.icon --compile "$resources" \
     --app-icon Glade --platform macosx --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" \
     --output-partial-info-plist "$icon_info" --output-format human-readable-text
 cp Resources/GradleIcon.png "$resources/GradleIcon.png"
+cp Resources/SF-Symbol-Names.txt "$resources/SF-Symbol-Names.txt"
 for locale in en zh-Hans; do
     mkdir -p "$resources/$locale.lproj"
     cp "Resources/$locale.lproj/Localizable.strings" "$resources/$locale.lproj/Localizable.strings"

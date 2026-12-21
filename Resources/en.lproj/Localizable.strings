@@ -328,3 +328,15 @@
 "%@ 还有 %@ 项可分批清理。" = "%@ %@ eligible items remain.";
 "未发现符合清理条件的 Xcode 编译文件。" = "No eligible Xcode build files were found.";
 "SDK Manager 卸载超时；恢复副本已保留，请在清理记录核对镜像状态。" = "SDK Manager timed out. The recovery copy was kept. Check the image status in Cleanup History.";
+"菜单栏图标" = "Menu Bar Icon";
+"扫帚" = "Broom";
+"磁盘" = "Drive";
+"文件堆叠" = "File Stack";
+"星光" = "Sparkles";
+"自定义" = "Custom";
+"选择 SF Symbol" = "Choose an SF Symbol";
+"SF Symbols" = "SF Symbols";
+"搜索图标" = "Search symbols";
+"保存" = "Save";
+"没有可用的系统图标" = "No system symbols available";
+"未找到匹配的图标" = "No matching symbols";
