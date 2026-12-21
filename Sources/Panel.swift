@@ -206,7 +206,9 @@ struct Panel: View {
                         }
                     }
                     if !model.developmentLoading {
-                        compactAction(L("刷新开发产物"), icon: "arrow.clockwise") { model.scanDevelopmentCleanup() }
+                        compactAction(L("刷新开发产物"), icon: "arrow.clockwise", enabled: !model.cleanupWriting) {
+                            model.scanDevelopmentCleanup()
+                        }
                     }
                 }
                 .font(.system(size: 12))
@@ -257,7 +259,8 @@ struct Panel: View {
                         compactAction(L("取消下载"), icon: "xmark") { model.discardAndroidRecovery() }
                     } else {
                         if model.androidRecoveryItem == item.id, let error = model.androidRecoveryError { Text(error) }
-                        compactAction(L("下载并验证恢复归档 · %@", sizeText(archive.size)), icon: "arrow.down.circle") {
+                        compactAction(L("下载并验证恢复归档 · %@", sizeText(archive.size)), icon: "arrow.down.circle",
+                                      enabled: !model.cleanupRunning && !model.running) {
                             model.prepareAndroidRecovery(item)
                         }
                     }
@@ -535,7 +538,6 @@ struct Panel: View {
     }
 
     private func startProject(_ url: URL) {
-        guard !model.projectRunning else { return }
         showingProjectDetail = true
         projectFolder = 0
         model.scanProject(url)
@@ -560,6 +562,7 @@ struct Panel: View {
                 Button(L("关于 Glade")) { showPreferences(.about) }
                 Divider()
                 Button(L("退出Glade")) { NSApp.terminate(nil) }.keyboardShortcut("q")
+                    .disabled(model.cleanupWriting)
             } label: {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 18, weight: .medium))

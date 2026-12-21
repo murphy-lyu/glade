@@ -3,17 +3,21 @@ import Foundation
 
 let fm = FileManager.default
 let home = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().appendingPathComponent("cleanroom-fixture-\(UUID().uuidString)")
+defer { try? fm.removeItem(at: home) }
 let derived = home.appendingPathComponent("Library/Developer/Xcode/DerivedData")
 let cache = home.appendingPathComponent(".gradle/caches")
 let expected = [
     "Library/Developer/Xcode/DerivedData/Sample/Build/Intermediates.noindex/unit.o",
     "Library/Developer/Xcode/DerivedData/ModuleCache.noindex/Module.pcm",
-    ".gradle/caches/build-cache-1/cache-entry"
+    ".gradle/caches/build-cache-1/cache-entry",
+    ".gradle/caches/build-cache-12/cache-entry"
 ]
 let excluded = [
     "Library/Developer/Xcode/DerivedData/Other/build/Intermediates.noindex/custom.o",
     "Library/Developer/Xcode/DerivedData/Repo/Build/Intermediates.noindex/.git",
-    ".gradle/caches/modules-2/dependency.jar"
+    ".gradle/caches/modules-2/dependency.jar",
+    ".gradle/caches/build-cache-/cache-entry",
+    ".gradle/caches/build-cache-12-old/cache-entry"
 ]
 let sessions = [
     ".codex/sessions/2026/12/18/rollout-active.jsonl",

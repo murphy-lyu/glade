@@ -201,20 +201,28 @@ final class ScheduledChecks: NSObject, ObservableObject, UNUserNotificationCente
         let signatures = defaults.stringArray(forKey: "scheduledCheck.reminded") ?? []
         guard signatures.allSatisfy({ ScheduledCheckCore.shouldRemind(candidate, previousSignature: $0) }) else { return }
         guard let center = notificationCenter else { return }
-        notificationStatus = await center.notificationSettings().authorizationStatus
-        guard config.enabled, revision == currentRevision, !Task.isCancelled, notificationsEnabled else { return }
+        let status = await center.notificationSettings().authorizationStatus
+        guard config.enabled, revision == currentRevision, !Task.isCancelled else { return }
+        notificationStatus = status
+        guard notificationsEnabled else { return }
         let content = UNMutableNotificationContent()
         content.title = L("有值得核对的清理候选")
         content.subtitle = candidate.title
         content.body = L("启动盘可用 %@，本批可移到废纸篓 %@。", sizeText(candidate.availableBytes), sizeText(candidate.bytes))
         do {
             try await center.add(UNNotificationRequest(identifier: Self.reminderID, content: content, trigger: nil))
+            guard config.enabled, revision == currentRevision, !Task.isCancelled else {
+                center.removePendingNotificationRequests(withIdentifiers: [Self.reminderID])
+                center.removeDeliveredNotifications(withIdentifiers: [Self.reminderID])
+                return
+            }
             defaults.set(Array(([candidate.signature] + signatures).prefix(16)), forKey: "scheduledCheck.reminded")
-            if !config.enabled { center.removeDeliveredNotifications(withIdentifiers: [Self.reminderID]) }
         } catch {
             let failure = error as NSError
             Self.notificationLog.error("Notification delivery failed: \(failure.domain, privacy: .public) \(failure.code)")
-            self.error = L("无法发送检查通知。")
+            if config.enabled, revision == currentRevision, !Task.isCancelled {
+                self.error = L("无法发送检查通知。")
+            }
         }
     }
 

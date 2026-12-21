@@ -104,8 +104,9 @@ enum AndroidImageRemoval {
         }
     }
 
-    static func restore(_ record: Receipt) throws {
-        try checkAndroidIdle()
+    static func restore(_ record: Receipt, checkIdle: (() throws -> Void)? = nil) throws {
+        let checkIdle = checkIdle ?? checkAndroidIdle
+        try checkIdle()
         let root = receiptRoot(record.sdk)
         let folder = root.appendingPathComponent(record.id.uuidString, isDirectory: true)
         guard sdkRoot(for: record.item)?.path == record.sdk.path, privateDirectory(root), privateDirectory(folder) else {
@@ -120,7 +121,7 @@ enum AndroidImageRemoval {
             throw CleanupError(L("无法核实 Android 恢复副本。"))
         }
         guard let package = stored.item.androidPackage else { throw CocoaError(.fileReadUnknown) }
-        try checkAndroidIdle()
+        try checkIdle()
         let parts = package.id.components(separatedBy: ";")
         guard let leaf = parts.last,
               restoreBackup(from: folder, to: stored.sdk, parents: parts.dropLast(), name: leaf,
@@ -240,16 +241,27 @@ enum AndroidImageRemoval {
         guard !busy else { throw CleanupError(L("请先退出 Android Studio、模拟器和 SDK 工具。")) }
     }
 
-    private static func run(_ executable: URL, _ arguments: [String], environment: [String: String]) throws {
+    static func run(_ executable: URL, _ arguments: [String], environment: [String: String],
+                    timeout: DispatchTimeInterval = .seconds(120)) throws {
         let process = Process()
+        let completed = DispatchSemaphore(value: 0)
         process.executableURL = executable
         process.arguments = arguments
         process.environment = environment
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { _ in completed.signal() }
         try process.run()
-        process.waitUntilExit()
+        if completed.wait(timeout: .now() + timeout) == .timedOut {
+            if process.isRunning { process.terminate() }
+            if completed.wait(timeout: .now() + .seconds(2)) == .timedOut {
+                if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+                // Keep the SDK transaction locked until the tool actually exits.
+                completed.wait()
+            }
+            throw CleanupError(L("SDK Manager 卸载超时；恢复副本已保留，请在清理记录核对镜像状态。"))
+        }
         guard process.terminationStatus == 0 else { throw CleanupError(L("SDK Manager 未完成卸载；恢复副本已保留。")) }
     }
 }

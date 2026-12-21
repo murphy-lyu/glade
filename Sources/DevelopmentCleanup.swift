@@ -71,16 +71,8 @@ enum XcodeBuildArtifacts {
     }
 
     static func scan(root: URL) throws -> [DevelopmentCleanupItem] {
+        guard try hasLocalRoot(root) else { return [] }
         let files = FileManager.default
-        var rootInfo = stat()
-        if lstat(root.path, &rootInfo) != 0 {
-            if errno == ENOENT { return [] }
-            throw CocoaError(.fileReadNoPermission)
-        }
-        guard isLocalDirectory(root), root.path == root.resolvingSymlinksInPath().path else {
-            throw CocoaError(.fileReadUnsupportedScheme)
-        }
-
         var items: [DevelopmentCleanupItem] = []
         let children = try files.contentsOfDirectory(atPath: root.path).sorted()
         for name in children {
@@ -92,7 +84,7 @@ enum XcodeBuildArtifacts {
             let metadata = derived.appendingPathComponent("info.plist")
             let workspace = workspacePath(from: metadata)
             let title = workspace?.deletingPathExtension().lastPathComponent ?? derived.lastPathComponent
-            if !isLocalDirectory(build) || !isLocalDirectory(output) || output.path != output.resolvingSymlinksInPath().path {
+            if !hasLocalOutput(output, in: build) {
                 items.append(DevelopmentCleanupItem(kind: .xcodeBuild, title: title,
                     detail: workspace?.path ?? L("未能从 Xcode 元数据确定工程归属。"),
                     path: derived.path, bytes: nil, recommendation: L("保留 · 无可验证的编译中间产物"), canPreview: false))
@@ -108,6 +100,33 @@ enum XcodeBuildArtifacts {
                 canPreview: preview != nil, xcodePreview: preview))
         }
         return items
+    }
+
+    static func preview(output: URL, in root: URL) throws -> (workspace: URL, files: [XcodeBuildPreview.File])? {
+        let build = output.deletingLastPathComponent()
+        let derived = build.deletingLastPathComponent()
+        guard output.lastPathComponent == "Intermediates.noindex", build.lastPathComponent == "Build",
+              derived.deletingLastPathComponent().path == root.path,
+              try hasLocalRoot(root), isLocalDirectory(derived), hasLocalOutput(output, in: build),
+              let workspace = verifiedWorkspace(for: output),
+              let preview = try inspect(output) else { return nil }
+        return (workspace, preview.files)
+    }
+
+    private static func hasLocalRoot(_ root: URL) throws -> Bool {
+        var rootInfo = stat()
+        if lstat(root.path, &rootInfo) != 0 {
+            if errno == ENOENT { return false }
+            throw CocoaError(.fileReadNoPermission)
+        }
+        guard isLocalDirectory(root), root.path == root.resolvingSymlinksInPath().path else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        return true
+    }
+
+    private static func hasLocalOutput(_ output: URL, in build: URL) -> Bool {
+        isLocalDirectory(build) && isLocalDirectory(output) && output.path == output.resolvingSymlinksInPath().path
     }
 
     private static func isLocalDirectory(_ url: URL) -> Bool {

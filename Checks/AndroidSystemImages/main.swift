@@ -161,7 +161,7 @@ if CommandLine.arguments.contains("--restore-missing-parents") {
     let outside = home.appendingPathComponent("other-sdk-images", isDirectory: true)
     try fm.createDirectory(at: outside, withIntermediateDirectories: false)
     try fm.createSymbolicLink(at: images, withDestinationURL: outside)
-    precondition((try? AndroidImageRemoval.restore(receipt)) == nil && receipt.canRestore)
+    precondition((try? AndroidImageRemoval.restore(receipt, checkIdle: {})) == nil && receipt.canRestore)
     let outsideFiles = try fm.contentsOfDirectory(atPath: outside.path)
     precondition(outsideFiles.isEmpty)
     try fm.removeItem(at: images)
@@ -169,15 +169,28 @@ if CommandLine.arguments.contains("--restore-missing-parents") {
     try fm.createDirectory(at: verificationImage, withIntermediateDirectories: true)
     let collision = verificationImage.appendingPathComponent("new-content")
     try Data([9]).write(to: collision)
-    precondition((try? AndroidImageRemoval.restore(receipt)) == nil)
+    precondition((try? AndroidImageRemoval.restore(receipt, checkIdle: {})) == nil)
     let retained = try Data(contentsOf: collision)
     precondition(retained == Data([9]))
     try fm.removeItem(at: images)
 
-    try AndroidImageRemoval.restore(receipt)
+    let busyFixture = CleanupError("Android tools became busy during verification")
+    var idleChecks = 0
+    do {
+        try AndroidImageRemoval.restore(receipt) {
+            idleChecks += 1
+            if idleChecks == 2 { throw busyFixture }
+        }
+        preconditionFailure("The final idle check must block restore")
+    } catch let error as CleanupError {
+        precondition(error.errorDescription == busyFixture.errorDescription)
+    }
+    precondition(idleChecks == 2 && receipt.canRestore && !fm.fileExists(atPath: images.path))
+
+    try AndroidImageRemoval.restore(receipt, checkIdle: {})
     let restored = try Data(contentsOf: verificationImage.appendingPathComponent("system.img"))
     precondition(restored == original && receipt.restored && !receipt.canRestore)
-    print("PASS: Android restore recreated removed SDK parents without following symlinks or overwriting an image")
+    print("PASS: Android restore rechecked tool activity and recreated removed SDK parents without following symlinks or overwriting an image")
 }
 
 if CommandLine.arguments.contains("--live-catalog") {
@@ -211,4 +224,13 @@ if CommandLine.arguments.contains("--full-recovery") {
     print("PASS: Glade fetched and verified all 211426314 official bytes for Android 21 ARM64 revision 4.")
 }
 
-print("PASS: local images and AVD protection, exact catalog revision and channel, archive scope, ambiguous and unsupported downloads")
+let managerProbeStart = DispatchTime.now()
+do {
+    try AndroidImageRemoval.run(URL(fileURLWithPath: "/bin/sleep"), ["10"], environment: [:],
+                                timeout: .milliseconds(100))
+    preconditionFailure("A stalled SDK Manager process must time out")
+} catch let error as CleanupError {
+    precondition(error.localizedDescription.contains("超时"), "The stalled tool must report a timeout")
+}
+precondition(DispatchTime.now() < managerProbeStart + .seconds(6), "The timeout must stop the local process")
+print("PASS: local images and AVD protection, exact catalog revision and channel, archive scope, ambiguous and unsupported downloads, SDK Manager timeout")

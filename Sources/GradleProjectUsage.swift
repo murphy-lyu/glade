@@ -113,7 +113,7 @@ struct GradleProjectUsage: Encodable, Sendable {
             return Location(url: url, bytes: nil, note: missing ? L("目录尚未创建") : L("未能盘点"))
         }
         return Location(url: url, bytes: folder.bytes,
-                        note: project.reachedLimit ? L("部分统计") : nil)
+                        note: project.isPartial ? L("部分统计") : nil)
     }
 
     private static func inspectShared(_ url: URL, in project: ProjectUsage) throws -> Location {
@@ -122,7 +122,7 @@ struct GradleProjectUsage: Encodable, Sendable {
         }
         do {
             let usage = try ProjectUsage.scan(url, limit: 100_000)
-            let note = usage.reachedLimit || usage.skipped > 0 ? L("部分统计") : nil
+            let note = usage.isPartial ? L("部分统计") : nil
             return Location(url: url, bytes: usage.folders[0].bytes, note: note)
         } catch is CancellationError {
             throw CancellationError()

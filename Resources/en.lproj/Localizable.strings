@@ -327,3 +327,4 @@
 "%@ 当前没有符合条件的 Gradle 文件。" = "%@ No eligible Gradle files remain.";
 "%@ 还有 %@ 项可分批清理。" = "%@ %@ eligible items remain.";
 "未发现符合清理条件的 Xcode 编译文件。" = "No eligible Xcode build files were found.";
+"SDK Manager 卸载超时；恢复副本已保留，请在清理记录核对镜像状态。" = "SDK Manager timed out. The recovery copy was kept. Check the image status in Cleanup History.";

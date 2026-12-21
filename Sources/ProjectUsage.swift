@@ -21,6 +21,8 @@ struct ProjectUsage: Sendable {
     let folders: [Folder]
     let skipped: Int
     let reachedLimit: Bool
+    let incomplete: Bool
+    var isPartial: Bool { reachedLimit || incomplete }
 
     func rows(in index: Int) -> [Row] {
         let folder = folders[index]
@@ -49,6 +51,7 @@ struct ProjectUsage: Sendable {
         var entries = 0
         var index = 0
         var reachedLimit = false
+        var incomplete = false
 
         scanFolders: while index < folders.count {
             try Task.checkCancellation()
@@ -56,6 +59,7 @@ struct ProjectUsage: Sendable {
             guard lstat(folder.path, &info) == 0, info.st_dev == device, info.st_ino == identities[index],
                   info.st_mode & S_IFMT == S_IFDIR, info.st_flags & UInt32(SF_DATALESS) == 0 else {
                 skipped += 1
+                incomplete = true
                 index += 1
                 continue
             }
@@ -63,9 +67,11 @@ struct ProjectUsage: Sendable {
                                                options: [.skipsSubdirectoryDescendants],
                                                errorHandler: { _, _ in
                 skipped += 1
+                incomplete = true
                 return false
             }) else {
                 skipped += 1
+                incomplete = true
                 index += 1
                 continue
             }
@@ -76,11 +82,12 @@ struct ProjectUsage: Sendable {
                     break scanFolders
                 }
                 entries += 1
-                guard lstat(url.path, &info) == 0, info.st_dev == device,
-                      info.st_flags & UInt32(SF_DATALESS) == 0 else {
+                guard lstat(url.path, &info) == 0, info.st_flags & UInt32(SF_DATALESS) == 0 else {
                     skipped += 1
+                    incomplete = true
                     continue
                 }
+                guard info.st_dev == device else { skipped += 1; continue }
                 let bytes = Int64(info.st_blocks) * 512
                 switch info.st_mode & S_IFMT {
                 case S_IFDIR:
@@ -113,7 +120,7 @@ struct ProjectUsage: Sendable {
                 folders[parent].bytes += folders[child].bytes
             }
         }
-        return ProjectUsage(folders: folders, skipped: skipped, reachedLimit: reachedLimit)
+        return ProjectUsage(folders: folders, skipped: skipped, reachedLimit: reachedLimit, incomplete: incomplete)
     }
 
     private static func largerFirst(_ lhs: Row, _ rhs: Row) -> Bool {

@@ -149,6 +149,10 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         return false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        model.cleanupWriting ? .terminateCancel : .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         scheduledChecks.stop()
         model.discardAndroidRecovery()
@@ -330,6 +334,7 @@ final class ScanModel: ObservableObject {
     var cleanupRunning: Bool { cleanupActivity != nil }
     var cleanupHistoryRunning: Bool { cleanupActivity == .history || cleanupActivity == .restore }
     var cleanupMoving: Bool { cleanupActivity == .move }
+    var cleanupWriting: Bool { cleanupMoving || cleanupActivity == .restore }
     private let cleanup: CleanupStorage
     private let inventory: @Sendable () throws -> ScanResult
     private var task: Task<Void, Never>?
@@ -341,6 +346,7 @@ final class ScanModel: ObservableObject {
     @Published private(set) var projectRunning = false
     @Published private(set) var projectError: String?
     private var projectTask: Task<Void, Never>?
+    private var projectRequest: UUID?
 
     init(cleanup: CleanupStorage = .personal, inventory: @escaping @Sendable () throws -> ScanResult = {
         try Scanner.run(gradleHome: configuredHome("GRADLE_USER_HOME"), codexHome: configuredHome("CODEX_HOME"))
@@ -364,7 +370,6 @@ final class ScanModel: ObservableObject {
         let current = projectRoot
         Task {
             var discovered: [String: GitRepository] = [:]
-            var probing: Set<String> = []
             await withTaskGroup(of: GitRepositoryInventory.self) { group in
                 for location in GitRepositoryInventory.searchLocations {
                     group.addTask(priority: .utility) {
@@ -375,25 +380,22 @@ final class ScanModel: ObservableObject {
                     for item in result.repositories {
                         discovered[item.root.standardizedFileURL.path] = item
                     }
-                    let projects = GitRepositoryInventory(repositories: Array(discovered.values)).sorted().repositories
-                    suggestedProjects = projects
-                    for item in projects.prefix(8) {
-                        let path = item.root.standardizedFileURL.path
-                        guard probing.insert(path).inserted else { continue }
-                        Task {
-                            let probe = Task.detached(priority: .background) {
-                                try? ProjectUsage.scan(item.root, limit: 40_000)
-                            }
-                            if let usage = await probe.value, suggestedProjectSizes[path] == nil {
-                                suggestedProjectSizes[path] = ProjectSummary(
-                                    bytes: usage.folders[0].bytes, partial: usage.reachedLimit
-                                )
-                            }
-                        }
-                    }
+                    suggestedProjects = GitRepositoryInventory(repositories: Array(discovered.values)).sorted().repositories
                 }
             }
             discoveringProjects = false
+            for item in (suggestedProjects ?? []).prefix(8) {
+                let path = item.root.standardizedFileURL.path
+                guard suggestedProjectSizes[path] == nil else { continue }
+                let probe = Task.detached(priority: .background) {
+                    try? ProjectUsage.scan(item.root, limit: 40_000)
+                }
+                if let usage = await probe.value, suggestedProjectSizes[path] == nil {
+                    suggestedProjectSizes[path] = ProjectSummary(
+                        bytes: usage.folders[0].bytes, partial: usage.isPartial
+                    )
+                }
+            }
         }
     }
 
@@ -417,7 +419,7 @@ final class ScanModel: ObservableObject {
             defer { developmentLoading = false }
             do {
                 let items = try await worker.value
-                if let id = androidRecoveryItem,
+                if !cleanupWriting, let id = androidRecoveryItem,
                    !items.contains(where: { $0.id == id && $0.canPreview && $0.androidRecoverySource != nil }) {
                     discardAndroidRecovery()
                 }
@@ -430,7 +432,7 @@ final class ScanModel: ObservableObject {
     }
 
     func prepareAndroidRecovery(_ item: DevelopmentCleanupItem) {
-        guard androidRecoveryTask == nil, !developmentLoading, item.canPreview,
+        guard androidRecoveryTask == nil, !developmentLoading, !cleanupRunning, !running, item.canPreview,
               let package = item.androidPackage, let source = item.androidRecoverySource else { return }
         androidRecovery?.discard()
         androidRecovery = nil
@@ -451,7 +453,11 @@ final class ScanModel: ObservableObject {
                         }
                         return try AndroidSystemImages.revalidatePreviews([item], home: home)
                     }
-                    let fresh = try await inventory.value
+                    let fresh = try await withTaskCancellationHandler {
+                        try await inventory.value
+                    } onCancel: {
+                        inventory.cancel()
+                    }
                     try Task.checkCancellation()
                     guard fresh.first?.canPreview == true else {
                         developmentItems = developmentItems?.map { $0.id == item.id ? (fresh.first ?? $0) : $0 }
@@ -536,14 +542,21 @@ final class ScanModel: ObservableObject {
     }
 
     func scanProject(_ root: URL) {
-        guard !projectRunning else { return }
+        projectTask?.cancel()
+        let request = UUID()
+        projectRequest = request
         projectRoot = root
         project = nil
         projectError = nil
         projectRunning = true
         let worker = Task.detached(priority: .utility) { try ProjectInspection.scan(root) }
         projectTask = Task {
-            defer { projectRunning = false; projectTask = nil }
+            defer {
+                if projectRequest == request {
+                    projectRunning = false
+                    projectTask = nil
+                }
+            }
             do {
                 let result = try await withTaskCancellationHandler {
                     try await worker.value
@@ -553,12 +566,12 @@ final class ScanModel: ObservableObject {
                 try Task.checkCancellation()
                 project = result
                 suggestedProjectSizes[root.standardizedFileURL.path] = ProjectSummary(
-                    bytes: result.usage.folders[0].bytes, partial: result.usage.reachedLimit
+                    bytes: result.usage.folders[0].bytes, partial: result.usage.isPartial
                 )
             } catch is CancellationError {
-                projectError = L("项目盘点已取消")
+                if projectRequest == request { projectError = L("项目盘点已取消") }
             } catch {
-                projectError = error.localizedDescription
+                if projectRequest == request { projectError = error.localizedDescription }
             }
         }
     }
@@ -623,9 +636,8 @@ final class ScanModel: ObservableObject {
             } else {
                 remainingGradleFiles = nil
             }
-            return (outcome, Result { try storage.history() }, remainingGradleFiles)
-        } finished: { outcome, receipts, remainingGradleFiles in
-            self.updateCleanupReceipts(receipts)
+            return (outcome, remainingGradleFiles)
+        } finished: { outcome, remainingGradleFiles in
             if let note = outcome.note {
                 self.cleanupMessage = L("废纸篓移动失败。%@ 请在「清理记录」核对并恢复暂存文件。", String(describing: note))
             } else if outcome.unexpected > 0 {
@@ -699,7 +711,10 @@ final class ScanModel: ObservableObject {
             do { finished(try await worker.value) }
             catch {
                 if activity == .history { cleanupHistoryMessage = error.localizedDescription }
-                else { cleanupMessage = error.localizedDescription }
+                else {
+                    if activity == .preview { selected.removeAll() }
+                    cleanupMessage = error.localizedDescription
+                }
             }
             cleanupActivity = nil
             if refreshInventory { scan(preservingCleanupMessages: true) }

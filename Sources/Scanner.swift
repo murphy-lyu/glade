@@ -55,8 +55,7 @@ enum Scanner {
         let volume = try FileManager.default.attributesOfFileSystem(forPath: home.path)
         let xcode = home.appendingPathComponent("Library/Developer/Xcode/DerivedData")
         let gradle = (gradleHome ?? home.appendingPathComponent(".gradle")).appendingPathComponent("caches")
-        let root = URL(fileURLWithPath: "/", isDirectory: true)
-        let volumeName = (try? root.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? L("启动磁盘")
+        let volumeName = (try? home.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? L("启动磁盘")
         let codex = codexHome ?? home.appendingPathComponent(".codex")
         let gemini = home.appendingPathComponent(".gemini/tmp")
         return ScanResult(volumeName: volumeName, capacity: (volume[.systemSize] as? NSNumber)?.int64Value ?? 0,
@@ -161,6 +160,13 @@ enum Scanner {
         return usage
     }
 
+    private static func isGradleBuildCache(_ name: String) -> Bool {
+        let prefix = "build-cache-"
+        guard name.hasPrefix(prefix) else { return false }
+        let version = name.utf8.dropFirst(prefix.utf8.count)
+        return !version.isEmpty && version.allSatisfy { (48...57).contains($0) }
+    }
+
     private static func scan(name: String, roots: [URL], xcode: Bool) throws -> ToolResult {
         var candidates: [Candidate] = []
         var seen = Set<String>()
@@ -183,6 +189,7 @@ enum Scanner {
             }
             guard metadata.st_mode & S_IFMT == S_IFDIR else { issues += 1; continue }
             available += 1
+            let hasGradleCacheTag = !xcode && files.fileExists(atPath: root.appendingPathComponent("CACHEDIR.TAG").path)
             var pending: [(URL, [String])] = [(root, [])]
             while let (folder, parentParts) = pending.popLast() {
                 try Task.checkCancellation()
@@ -195,6 +202,7 @@ enum Scanner {
                     continue
                 }
                 for child in children {
+                    try Task.checkCancellation()
                     var entry = stat()
                     guard lstat(child.path, &entry) == 0 else { issues += 1; continue }
                     let kind = entry.st_mode & S_IFMT
@@ -212,8 +220,7 @@ enum Scanner {
                             || (relativeParts.count == 3
                                 && relativeParts[1] == "Build"
                                 && relativeParts[2] == "Intermediates.noindex")
-                        : parentParts.isEmpty && child.lastPathComponent.range(of: #"^build-cache-[0-9]+$"#, options: .regularExpression) != nil
-                            && files.fileExists(atPath: root.appendingPathComponent("CACHEDIR.TAG").path)
+                        : parentParts.isEmpty && hasGradleCacheTag && isGradleBuildCache(child.lastPathComponent)
                     if matches {
                         let usage = try measure(child, device: metadata.st_dev, seen: &seen)
                         total += usage.bytes

@@ -119,6 +119,7 @@ struct CleanupStorage {
         try verifyCacheTag()
         try checkLock(directory) { _ in }
         let entries = try names(in: directory).compactMap { name -> CleanupEntry? in
+            try Task.checkCancellation()
             guard validName(name), let identity = try? archive(directory, name, minimumAge: 300) else { return nil }
             return CleanupEntry(name: name, identity: identity)
         }.sorted {
@@ -131,9 +132,7 @@ struct CleanupStorage {
 
     func previewXcode(at output: URL) throws -> CleanupPlan {
         guard let root = xcodeRoot, validXcodeSource(output),
-              let workspace = XcodeBuildArtifacts.verifiedWorkspace(for: output),
-              let preview = try XcodeBuildArtifacts.scan(root: root)
-                .first(where: { $0.path == output.path })?.xcodePreview else {
+              let preview = try XcodeBuildArtifacts.preview(output: output, in: root) else {
             throw CleanupError(L("无法核实此 Xcode 编译目录或工程归属。"))
         }
         let directory = try openDirectory(output)
@@ -149,7 +148,7 @@ struct CleanupStorage {
             return $0.identity.allocated > $1.identity.allocated
         }
         return CleanupPlan(id: UUID(), created: Date(), source: output, directory: identity,
-                           entries: Array(entries.prefix(128)), eligibleCount: entries.count, xcodeWorkspace: workspace)
+                           entries: Array(entries.prefix(128)), eligibleCount: entries.count, xcodeWorkspace: preview.workspace)
     }
 
     func execute(_ plan: CleanupPlan) throws -> CleanupOutcome {
