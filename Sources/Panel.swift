@@ -25,7 +25,6 @@ struct Panel: View {
     @SwiftUI.State private var expansionOverrides: [String: Bool] = [:]
     @SwiftUI.State private var scanScrollRequest = false
     @SwiftUI.State private var showingCleanupHistory = false
-    @SwiftUI.State private var armedPlan: UUID?
     @SwiftUI.State private var expandedCleanupPlan: UUID?
     @SwiftUI.State private var selectedReceiptID: UUID?
     @SwiftUI.State private var showingDevelopmentCleanup = false
@@ -1096,13 +1095,6 @@ struct Panel: View {
             footerAction
         }
         .frame(minHeight: 38)
-        .task(id: model.cleanupPlan?.id) {
-            guard let planID = model.cleanupPlan?.id else { return }
-            // Keep a second click on the scan button from activating the new trash action.
-            do { try await Task.sleep(nanoseconds: UInt64(NSEvent.doubleClickInterval * 1_000_000_000)) }
-            catch { return }
-            armedPlan = planID
-        }
     }
 
     private enum FooterAction {
@@ -1133,21 +1125,39 @@ struct Panel: View {
         return .scan
     }
 
+    @ViewBuilder
     private var footerAction: some View {
         let action = currentFooterAction
+        if action == .review {
+            HStack(spacing: 9) {
+                ProgressView().controlSize(.small).tint(muted)
+                    .accessibilityHidden(true)
+                Text(action.label.title)
+            }
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(primaryText)
+            .frame(width: 205, height: 38)
+            .background { cardSurface }
+        } else {
+            footerButton(action)
+        }
+    }
+
+    private func footerButton(_ action: FooterAction) -> some View {
         let label = action.label
         let available: Bool
         switch action {
         case .review, .move, .history: available = false
-        case .trash: available = armedPlan != nil && armedPlan == model.cleanupPlan?.id
         case .android: available = !model.developmentLoading
-        case .scan, .rescan, .cancelScan: available = true
+        case .scan, .rescan, .cancelScan, .trash: available = true
         }
 
         return Button(role: action == .trash || action == .android ? .destructive : nil) {
             if let event = NSApp.currentEvent {
                 if event.type == .keyDown && event.isARepeat { return }
-                if action == .cancelScan, event.type == .leftMouseUp, event.clickCount > 1 { return }
+                // Do not let a second click on the scan button cancel or trash.
+                if action == .cancelScan || action == .trash,
+                   event.type == .leftMouseUp, event.clickCount > 1 { return }
             }
             switch action {
             case .scan, .rescan:
