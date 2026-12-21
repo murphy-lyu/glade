@@ -602,6 +602,7 @@ final class ScanModel: ObservableObject {
         guard hasExecutableSelection else { return }
         runCleanup { try $0.preview() } finished: { plan in
             if plan.entries.isEmpty {
+                self.selected.removeAll()
                 self.cleanupMessage = L("本次没有符合条件的构建缓存文件。")
             } else {
                 self.cleanupPlan = plan
@@ -614,17 +615,30 @@ final class ScanModel: ObservableObject {
         cleanupPlan = nil
         runCleanup(activity: .move, refreshInventory: true) { storage in
             let outcome = try storage.execute(plan)
-            return (outcome, Result { try storage.history() })
-        } finished: { outcome, receipts in
+            let remainingGradleFiles: Int?
+            if !plan.isXcode && outcome.note == nil && outcome.unexpected == 0 {
+                remainingGradleFiles = try? storage.preview().eligibleCount
+            } else {
+                remainingGradleFiles = nil
+            }
+            return (outcome, Result { try storage.history() }, remainingGradleFiles)
+        } finished: { outcome, receipts, remainingGradleFiles in
             self.updateCleanupReceipts(receipts)
             if let note = outcome.note {
                 self.cleanupMessage = L("废纸篓移动失败。%@ 请在「清理记录」核对并恢复暂存文件。", String(describing: note))
             } else if outcome.unexpected > 0 {
                 self.cleanupMessage = L("检测到文件身份异常，请核对清理记录。")
             } else {
-                self.cleanupMessage = outcome.skipped == 0
+                let message = outcome.skipped == 0
                     ? L("已移到废纸篓 %@ 项。", String(describing: outcome.done))
                     : L("已移到废纸篓 %@ 项，跳过 %@ 项。", String(describing: outcome.done), String(describing: outcome.skipped))
+                if let remainingGradleFiles {
+                    self.cleanupMessage = remainingGradleFiles == 0
+                        ? L("%@ 当前没有符合条件的 Gradle 文件。", message)
+                        : L("%@ 还有 %@ 项可分批清理。", message, remainingGradleFiles.formatted())
+                } else {
+                    self.cleanupMessage = message
+                }
             }
             if plan.isXcode { self.scanDevelopmentCleanup() }
         }

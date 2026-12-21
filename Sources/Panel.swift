@@ -40,7 +40,7 @@ struct Panel: View {
     private enum Section: Hashable { case top, development, project }
     private let toolSizeWidth: CGFloat = 94
     private let toolCleanupWidth: CGFloat = 164
-    private var candidateBytes: Int64 {
+    private var gradleCacheBytes: Int64 {
         model.result?.tools.flatMap(\.candidates).filter(model.isCleanupSource).reduce(0) { $0 + $1.bytes } ?? 0
     }
 
@@ -176,11 +176,12 @@ struct Panel: View {
                             let group = items.filter { $0.kind == kind }
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(kind.title).font(.system(size: 13, weight: .semibold))
-                                if group.isEmpty {
+                                if kind == .xcodeBuild && group.allSatisfy({ !$0.canPreview && !$0.path.isEmpty }) {
+                                    Text(L("未发现符合清理条件的 Xcode 编译文件。")).foregroundStyle(muted)
+                                } else if group.isEmpty {
                                     Text(L("未发现条目")).foregroundStyle(muted)
-                                } else {
-                                    ForEach(group) { developmentCleanupRow($0) }
                                 }
+                                ForEach(group) { developmentCleanupRow($0) }
                             }
                         }
                     }
@@ -581,8 +582,8 @@ struct Panel: View {
             Spacer()
             Rectangle().fill(line).frame(width: 1, height: 42)
             VStack(alignment: .leading, spacing: 1) {
-                Text(L("待核对的文件大小")).font(.system(size: 11)).foregroundStyle(muted)
-                Text(sizeText(candidateBytes)).font(.system(size: 27, weight: .bold)).foregroundStyle(accent)
+                Text(L("Gradle 构建缓存占用")).font(.system(size: 11)).foregroundStyle(muted)
+                Text(sizeText(gradleCacheBytes)).font(.system(size: 27, weight: .bold)).foregroundStyle(accent)
                     .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
             }.frame(width: 181, alignment: .leading)
         }.padding(.vertical, 10)
@@ -627,7 +628,7 @@ struct Panel: View {
             HStack {
                 Text(L("项目")); Spacer()
                 Text(L("扫描结果")).frame(width: toolSizeWidth)
-                Text(L("清理")).frame(width: toolCleanupWidth)
+                Text(L("清理选项")).frame(width: toolCleanupWidth)
             }.font(.system(size: 11)).foregroundStyle(muted).padding(.horizontal, 8)
                 .frame(height: 25)
                 .background(surface, in: RoundedRectangle(cornerRadius: 6))
@@ -659,12 +660,12 @@ struct Panel: View {
                     .accessibilityValue(expanded ? L("已展开") : L("已收起"))
                 Group {
                     if tool.name == "Xcode" {
-                        compactAction(L("查看可清理项"), icon: "arrow.right", height: 24, action: reviewXcode)
+                        compactAction(L("查看编译产物"), icon: "arrow.right", height: 24, action: reviewXcode)
                             .padding(.vertical, 6)
                             .accessibilityHint(L("开发产物与模拟器"))
                     } else if let candidate {
                         HStack(spacing: 8) {
-                            Text(sizeText(candidate.bytes)).font(.system(size: 12, weight: .medium))
+                            Text(L("缓存占用 %@", sizeText(candidate.bytes))).font(.system(size: 12, weight: .medium))
                             checkBox(label: L("选择 %@ 候选", String(describing: tool.name)),
                                      checked: model.selected.contains(candidate.id),
                                      disabled: model.running || model.cleanupRunning) {
@@ -1162,9 +1163,12 @@ struct Panel: View {
                     Text(image.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
                     Text(L("Android 系统镜像")).font(.system(size: 11)).foregroundStyle(muted)
                 } else if let plan = model.cleanupPlan {
-                    Text(L("%@ 项 · %@", String(describing: plan.entries.count), String(describing: sizeText(plan.bytes))))
+                    Text(L("本批 %@ 项 · %@", plan.entries.count.formatted(), sizeText(plan.bytes)))
                         .font(.system(size: 16, weight: .semibold)).monospacedDigit()
-                    Text(L("%@ · 可从清理记录恢复", String(describing: plan.title))).font(.system(size: 11)).foregroundStyle(muted)
+                    Text(plan.eligibleCount > plan.entries.count
+                         ? L("%@ · 共 %@ 项符合条件，可分批清理", plan.title, plan.eligibleCount.formatted())
+                         : L("%@ · 可从清理记录恢复", plan.title))
+                        .font(.system(size: 11)).foregroundStyle(muted)
                 } else if let message = model.cleanupMessage {
                     Text(message).font(.system(size: 13, weight: .medium))
                         .lineLimit(2).help(message)
