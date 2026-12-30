@@ -625,7 +625,7 @@ final class ScanModel: ObservableObject {
                     let result = request.trash.execute(using: storage, stop: { stop.isCancelled })
                     movedBytes = result.movedBytes
                     messages.append(result.summary)
-                    guard result.issues.isEmpty, result.moved == request.trash.count else { throw CleanupError(L("请核对清理记录。")) }
+                    guard !result.logFailed, result.issues.isEmpty, result.moved == request.trash.count else { throw CleanupError(L("请核对清理记录。")) }
                 }
                 guard !stop.isCancelled else { throw CleanupError(L("已停止，未处理")) }
                 if let image = request.android {
@@ -813,7 +813,7 @@ final class ScanModel: ObservableObject {
         runCleanup(activity: .move, refreshScope: .disk) { storage in
             current.execute(using: storage, stop: { stop.isCancelled })
         } finished: { result in
-            let complete = result.issues.isEmpty && result.moved == current.count
+            let complete = !result.logFailed && result.issues.isEmpty && result.moved == current.count
             self.cleanupMessage = result.summary
             self.moveFeedback = .cleanup(complete ? result.summary : nil, partial: result.summary)
             self.lastMovedBytes = result.movedBytes

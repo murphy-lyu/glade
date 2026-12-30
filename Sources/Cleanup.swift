@@ -95,6 +95,12 @@ struct CleanupHistory {
     let unavailable: Int
 }
 
+// Legacy Boolean markers were written before the move. Only a completed
+// marker survives a later user rename without checking the original path.
+private enum SpecialtyRestoreState: String, Codable {
+    case completed
+}
+
 private struct CleanupRestoration: Codable {
     var completed = Set<String>()
     var pending = Set<String>()
@@ -108,6 +114,8 @@ struct CleanupOutcome: Codable {
     var unexpectedIndex: Int? = nil
     var trashName: String? = nil
     var note: String? = nil
+    var resultWriteFailed: Bool? = nil
+    var unverifiedIndices: [Int]? = nil
 }
 
 // In-memory hints for foreground scans only. Never use a cached digest in
@@ -209,7 +217,12 @@ struct CleanupStorage {
             guard batchIdentity.device == plan.directory.device else {
                 throw CleanupError(L("缓存与暂存目录位于不同磁盘，已停止本批。"))
             }
-            try writeJournal(CleanupManifest(plan: plan, batch: batchIdentity), name: filename, in: journalDirectory)
+            do {
+                try writeJournal(CleanupManifest(plan: plan, batch: batchIdentity), name: filename, in: journalDirectory)
+            } catch {
+                unlinkat(journalDirectory, plan.trashName, AT_REMOVEDIR)
+                throw error
+            }
 
             var done = 0
             var completedIndices = [Int]()
@@ -247,7 +260,24 @@ struct CleanupStorage {
                     outcome.note = error.localizedDescription
                 }
             }
-            try writeJournal(outcome, name: plan.id.uuidString + ".result", in: journalDirectory)
+            do {
+                try writeJournal(outcome, name: plan.id.uuidString + ".result", in: journalDirectory)
+            } catch {
+                // The manifest is durable. Reconcile the open batch with its
+                // reported destination before crediting any committed moves.
+                outcome.resultWriteFailed = true
+                if let name = outcome.trashName {
+                    let target = trash.appendingPathComponent(name)
+                    guard currentPath(batch, at: target) else { throw error }
+                    let verified = Set(verifiedEntries(plan, names: Set(try names(in: batch)), in: batch).map(\.name))
+                    guard currentPath(batch, at: target) else { throw error }
+                    let confirmed = completedIndices.filter { verified.contains(plan.entries[$0].name) }
+                    let missing = completedIndices.filter { !verified.contains(plan.entries[$0].name) }
+                    outcome = CleanupOutcome(done: confirmed.count, skipped: outcome.skipped, unexpected: missing.count,
+                                             completedIndices: confirmed, trashName: name,
+                                             resultWriteFailed: true, unverifiedIndices: missing)
+                }
+            }
             return outcome
         }
     }
@@ -814,9 +844,13 @@ struct CleanupStorage {
         }
     }
 
+    // Never move files under a manifest that recovery would reject.
+    static func validRecordSize(_ count: Int64) -> Bool { count > 0 && count < 1_000_000 }
+
     private func writeJournal<T: Encodable>(_ value: T, name: String, in directory: Int32,
                                             replacing: Bool = false) throws {
         let data = try JSONEncoder().encode(value)
+        guard Self.validRecordSize(Int64(data.count)) else { throw CleanupError(L("清理记录大小无效。")) }
         let temporary = ".writing-" + UUID().uuidString
         let descriptor = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw failure(L("建立批次记录")) }
@@ -834,7 +868,7 @@ struct CleanupStorage {
         let fd = try openRegular(directory, name, write: false)
         defer { close(fd) }
         let size = try regularInfo(fd).st_size
-        guard size > 0, size < 1_000_000 else { throw CleanupError(L("清理记录大小无效。")) }
+        guard Self.validRecordSize(size) else { throw CleanupError(L("清理记录大小无效。")) }
         let contents = readPrefix(fd, length: Int(size))
         guard contents.count == Int(size) else { throw failure(L("读取清理记录")) }
         return Data(contents)
@@ -875,7 +909,7 @@ extension CleanupStorage {
         defer { close(directory) }
         // Split on actual encoded size, including escaped and multibyte paths.
         func persist(_ page: CleanupReport) throws {
-            if try JSONEncoder().encode(page).count < 1_000_000 {
+            if Self.validRecordSize(Int64(try JSONEncoder().encode(page).count)) {
                 try writeJournal(page, name: UUID().uuidString + ".issues", in: directory)
                 return
             }
@@ -994,7 +1028,12 @@ extension CleanupStorage {
         defer { close(stage) }
         let batch = SpecialtyBatch(id: id, date: .now, artifacts: artifacts,
                                    staging: CleanupIdentity(try directoryInfo(stage, privateDirectory: true)))
-        try writeJournal(batch, name: id.uuidString + ".json", in: directory)
+        do {
+            try writeJournal(batch, name: id.uuidString + ".json", in: directory)
+        } catch {
+            unlinkat(directory, name, AT_REMOVEDIR)
+            throw error
+        }
 
         // Move only an empty container through Finder. The open descriptor remains
         // bound to its inode. Each project entry then has exactly one rename.
@@ -1041,13 +1080,18 @@ extension CleanupStorage {
         var renamed = [Int]()
         var committed = false
         defer {
-            if direct && !committed && !renamed.isEmpty {
+            if !committed && !renamed.isEmpty {
                 // Never overwrite newly generated files. The journal covers any
                 // entries that cannot safely be returned to their original path.
                 for index in renamed.reversed() {
                     let item = artifacts[index]
                     let url = item.url.deletingLastPathComponent()
-                    guard let parent = try? openDirectory(url) else { continue }
+                    defer {
+                        if destinationValid(), specialtyNamedIdentity(item, in: stage, name: String(index)) {
+                            onIssue?(item, true, direct ? L("请核对清理记录。") : L("仍在暂存区，请从清理记录恢复。"))
+                        }
+                    }
+                    guard destinationValid(), let parent = try? openDirectory(url) else { continue }
                     defer { close(parent) }
                     guard let info = try? directoryInfo(parent, privateDirectory: false),
                           item.parent.sameObject(as: CleanupIdentity(info)), currentPath(parent, at: url),
@@ -1111,6 +1155,7 @@ extension CleanupStorage {
         // partially moved batch is recoverable even without a Trash result record.
         try writeJournal(name, name: id.uuidString + ".trash", in: directory)
         let trashName = try sendToTrash(name, journalDirectory: directory)
+        committed = true
         if trashName != name {
             try writeJournal(trashName, name: id.uuidString + ".trash", in: directory, replacing: true)
         }
@@ -1139,13 +1184,19 @@ extension CleanupStorage {
                 for (index, artifact) in batch.artifacts.enumerated() {
                     if let location, specialtyNamedIdentity(artifact, in: location.fd, name: String(index)) {
                         remaining += 1
-                    } else if let data = try? readRecord(id.uuidString + "-\(index).restore", in: directory),
-                              (try? JSONDecoder().decode(Bool.self, from: data)) == true,
-                              let parent = try? openDirectory(artifact.url.deletingLastPathComponent()) {
-                        defer { close(parent) }
-                        if specialtyNamedIdentity(artifact, in: parent, name: artifact.url.lastPathComponent) {
-                            restored += 1
-                        }
+                        continue
+                    }
+                    let mark = id.uuidString + "-\(index).restore"
+                    guard let data = try? readRecord(mark, in: directory) else { continue }
+                    if (try? JSONDecoder().decode(SpecialtyRestoreState.self, from: data)) == .completed {
+                        restored += 1
+                        continue
+                    }
+                    guard (try? JSONDecoder().decode(Bool.self, from: data)) == true,
+                          let parent = try? openDirectory(artifact.url.deletingLastPathComponent()) else { continue }
+                    defer { close(parent) }
+                    if specialtyNamedIdentity(artifact, in: parent, name: artifact.url.lastPathComponent) {
+                        restored += 1
                     }
                 }
                 return SpecialtyReceipt(batch: batch, remaining: remaining, restored: restored, inTrash: location?.trashed == true)
@@ -1184,6 +1235,9 @@ extension CleanupStorage {
                 throw specialtyChanged()
             }
             guard fsync(parent) == 0, fsync(location.fd) == 0 else { throw failure(L("保存原位恢复状态")) }
+            // Keep the pending marker as a fallback if the disk fills after
+            // the verified restore. Never retry or undo a successful move.
+            try? writeJournal(SpecialtyRestoreState.completed, name: mark, in: directory, replacing: true)
             restored += 1
         }
         return restored
@@ -1202,11 +1256,15 @@ extension CleanupStorage {
     private func specialtyLocation(_ batch: SpecialtyBatch, in directory: Int32) throws -> (fd: Int32, trashed: Bool)? {
         let stage = openat(directory, batch.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if stage >= 0 {
-            guard batch.staging.sameObject(as: CleanupIdentity(try directoryInfo(stage, privateDirectory: true))) else {
+            do {
+                guard batch.staging.sameObject(as: CleanupIdentity(try directoryInfo(stage, privateDirectory: true))) else {
+                    throw specialtyChanged()
+                }
+                return (stage, false)
+            } catch {
                 close(stage)
-                throw specialtyChanged()
+                throw error
             }
-            return (stage, false)
         }
         guard errno == ENOENT else { throw specialtyChanged() }
         let reported = (try? readRecord(batch.id.uuidString + ".trash", in: directory))

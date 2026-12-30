@@ -63,7 +63,11 @@ enum DocumentAudit {
                     try Task.checkCancellation()
                     if remaining < reserve { issues[root.path] = L("已达到目录扫描上限"); break }
                     var s = stat()
-                    guard lstat(file.path,&s) == 0, s.st_flags & UInt32(SF_DATALESS) == 0, s.st_uid == geteuid() else { continue }
+                    guard lstat(file.path,&s) == 0 else {
+                        issues[file.path] = L("数据不完整")
+                        continue
+                    }
+                    guard s.st_flags & UInt32(SF_DATALESS) == 0, s.st_uid == geteuid() else { continue }
                     if s.st_mode & S_IFMT == S_IFDIR {
                         // Inspect only the relevant Gradle output branches, never admit them as documents.
                         if scope.contains(.largeFiles), file.lastPathComponent == "build" {
@@ -117,8 +121,11 @@ enum DocumentAudit {
             for url in files {
                 try Task.checkCancellation()
                 if let key = sample(url,home: home,size: size) { samples[key,default: []].append(url) }
-                else if large {
-                    rows.append(.init(url: url,kind: .largeDocument,bytes: size,artifact: nil,reason: L("项目文件或无法核实，保留")))
+                else {
+                    issues[url.path] = L("无法核对文件内容，已保留")
+                    if large {
+                        rows.append(.init(url: url,kind: .largeDocument,bytes: size,artifact: nil,reason: L("项目文件或无法核实，保留")))
+                    }
                 }
             }
             for group in samples.values {

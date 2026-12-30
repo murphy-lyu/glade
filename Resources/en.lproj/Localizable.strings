@@ -566,3 +566,5 @@
 "构建缓存与编译产物" = "Build caches and artifacts";
 "上次移走后，%@ 个原路径出现了新文件或目录。" = "New files or folders appeared at %@ previously cleared paths.";
 "含可选系统组件" = "Includes optional system components";
+"仍在暂存区，请从清理记录恢复。" = "Still in staging. Restore from Cleanup History.";
+"部分清理记录未能保存，请核对清理记录。" = "Some records could not be saved. Check Cleanup History.";

@@ -1,6 +1,17 @@
 import SwiftUI
 import AppKit
 
+private extension View {
+    @ViewBuilder
+    func whenChanged<Value: Equatable>(_ value: Value, perform action: @escaping () -> Void) -> some View {
+        if #available(macOS 14, *) {
+            onChange(of: value) { action() }
+        } else {
+            onChange(of: value) { _ in action() }
+        }
+    }
+}
+
 private struct PanelBackdrop: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
@@ -158,9 +169,9 @@ struct Panel: View {
                 .padding(.horizontal, 1)
                 .id(Section.top)
             }
-            .onChange(of: scanScrollRequest) { _ in scroll.scrollTo(Section.top, anchor: .top) }
-            .onChange(of: projectScrollRequest) { _ in scroll.scrollTo(Section.project, anchor: .top) }
-            .onChange(of: projectFolder) { _ in scroll.scrollTo(Section.project, anchor: .top) }
+            .whenChanged(scanScrollRequest) { scroll.scrollTo(Section.top, anchor: .top) }
+            .whenChanged(projectScrollRequest) { scroll.scrollTo(Section.project, anchor: .top) }
+            .whenChanged(projectFolder) { scroll.scrollTo(Section.project, anchor: .top) }
         }
     }
 
@@ -1336,6 +1347,7 @@ struct Panel: View {
                                 Text(L("已恢复 %@ 项", receipt.restored.formatted()))
                             }
                             if receipt.remaining > 0 {
+                                if !receipt.inTrash { Text(L("仍在暂存区，请从清理记录恢复。")).foregroundStyle(muted) }
                                 compactAction(L("恢复 %@ 项", receipt.remaining.formatted()), icon: "arrow.uturn.backward",
                                               enabled: !model.running && !model.cleanupRunning && !model.specialtyReadOnly) {
                                     model.restoreSpecialty(receipt)

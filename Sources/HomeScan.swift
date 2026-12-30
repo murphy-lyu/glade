@@ -272,7 +272,7 @@ struct CleanupReport: Codable, Sendable {
             parts.append(failed ? L("失败 %@ 项 · %@", items.count.formatted(), bytes)
                                : L("跳过 %@ 项 · %@", items.count.formatted(), bytes))
         }
-        if logFailed { parts.append(L("无法保存异常记录")) }
+        if logFailed { parts.append(L("部分清理记录未能保存，请核对清理记录。")) }
         return parts.joined(separator: "  ")
     }
 }
@@ -347,13 +347,14 @@ struct HomeBatch: Sendable {
             }
             do {
                 let outcome = try storage.execute(plan)
+                if outcome.resultWriteFailed == true { result.logFailed = true }
                 let completed = Set(outcome.completedIndices ?? [])
                 for (index, entry) in plan.entries.enumerated() {
                     if completed.contains(index), outcome.trashName != nil, outcome.note == nil {
                         result.moved += 1
                         result.movedBytes += entry.identity.allocated
                     } else {
-                        let failed = completed.contains(index) || outcome.unexpectedIndex == index
+                        let failed = completed.contains(index) || outcome.unexpectedIndex == index || outcome.unverifiedIndices?.contains(index) == true
                         record(plan.source.appendingPathComponent(entry.name), entry.identity.allocated, failed,
                                outcome.note ?? (failed ? L("请核对清理记录。") : L("缓存已变化或不符合清理条件")))
                     }

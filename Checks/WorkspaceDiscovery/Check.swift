@@ -136,6 +136,13 @@ import Foundation
         try write("Documents/Copy.pdf",data)
         var altered = data
         altered[27000] = 9
+        let unreadable = home.appendingPathComponent("Documents/Original.pdf")
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable.path)
+        let failedScan = try await HomeScan.inspect([.duplicates],storage: storage,project: nil,review: [],home: home)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadable.path)
+        precondition(failedScan.partial && failedScan.hasIssue(.duplicates))
+        precondition(failedScan.issuesByCategory[.duplicates]?[unreadable.path] != nil)
+        print("PASS: duplicate-only scan flags unreadable sample")
         try write("Documents/Different.pdf",altered)
         try write("Documents/Hard.pdf",data)
         try fm.linkItem(at:home.appendingPathComponent("Documents/Hard.pdf"),to:home.appendingPathComponent("Documents/Link.pdf"))

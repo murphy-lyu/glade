@@ -42,6 +42,26 @@ private func holdLock(_ path: String) throws {
     _ = FileHandle.standardInput.readData(ofLength: 1)
 }
 
+// Limit writes only in this isolated test process. Exercise a real short
+// manifest write without exhausting the user's disk or touching system Trash.
+private func checkJournalFailure(_ storage: CleanupStorage, plan: CleanupPlan) throws {
+    try require(CleanupStorage.validRecordSize(999_999) && !CleanupStorage.validRecordSize(1_000_000), "journal size boundary")
+    var original = rlimit()
+    try require(getrlimit(RLIMIT_FSIZE, &original) == 0, "getrlimit")
+    let previous = signal(SIGXFSZ, SIG_IGN)
+    defer { signal(SIGXFSZ, previous) }
+    var limited = original
+    limited.rlim_cur = 128
+    try require(setrlimit(RLIMIT_FSIZE, &limited) == 0, "setrlimit")
+    defer { precondition(setrlimit(RLIMIT_FSIZE, &original) == 0) }
+    do {
+        _ = try storage.execute(plan)
+        throw TestFailure("short manifest accepted")
+    } catch is CleanupError {}
+    try require(try files.contentsOfDirectory(atPath: storage.journal.path).isEmpty, "failed write left batch data")
+    try require(try storage.preview().entries == plan.entries, "failed journal write changed source")
+}
+
 private func test(systemTrash: Bool) throws {
     let root = URL(fileURLWithPath: "/private/tmp/glade-cleanup-check-\(UUID())", isDirectory: true)
     try files.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -96,6 +116,7 @@ private func test(systemTrash: Bool) throws {
     try require(try storage.preview().entries == plan.entries, "released lock should allow a fresh preview")
     try require(files.fileExists(atPath: one.path), "in-use check changed cache")
 
+    if !systemTrash { try checkJournalFailure(storage, plan: plan) }
     let replaced = two.deletingLastPathComponent().appendingPathComponent("old-two")
     try files.moveItem(at: two, to: replaced)
     let replacement = Data("different object".utf8)
@@ -104,6 +125,7 @@ private func test(systemTrash: Bool) throws {
     try require(finished.done == 1 && finished.skipped == 1 && finished.trashName != nil, "partial result did not trash verified item: \(finished)")
     try require(!files.fileExists(atPath: one.path), "moved file still at source")
     try require(try Data(contentsOf: two) == replacement, "post-preview replacement changed")
+    try require(try storage.preview().entries.isEmpty, "rescan still contains moved or invalid file")
     let batch = storage.trash.appendingPathComponent(finished.trashName!, isDirectory: true)
     defer { try? files.removeItem(at: batch) }
     let onDisk = try storage.history().receipts
@@ -200,7 +222,18 @@ private func testStagedRecovery() throws {
                 && !receipts[0].finished, "interrupted staged batch could not be recovered")
     try require(try storage.restore(receipts[0]).done == 1, "could not restore staged file")
     try require(try Data(contentsOf: item) == data, "staged recovery changed contents")
-    print("Cleanup checks passed (interrupted staging).")
+    try files.createDirectory(at: unavailableTrash, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let retry = try storage.preview()
+    try require(retry.entries.count == 1, "missing retry fixture")
+    // Force only the result record to fail after the manifest and Trash move.
+    try files.createDirectory(at: journal.appendingPathComponent(retry.id.uuidString + ".result"), withIntermediateDirectories: false)
+    let result = HomeBatch(plans: [retry], files: []).execute(using: storage)
+    print("result conflict", result.moved, result.issues.count, result.logFailed)
+    try require(result.moved == 1 && result.movedBytes == retry.bytes && result.issues.isEmpty && result.logFailed, "committed move counted as failure")
+    let saved = try storage.history().receipts.first { $0.id == retry.id }!
+    try require(try storage.restore(saved).done == 1, "missing receipt prevented recovery")
+    try require(try Data(contentsOf: item) == data, "wrong contents after recovery")
+    print("Cleanup checks passed (interrupted staging and result write failure).")
 }
 
 private func testXcode() throws {

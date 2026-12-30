@@ -41,19 +41,60 @@ let seenNestedOpen = try SpecialtyInspection.hasOpenHandles(compiler)
 precondition(busyCache >= 0 && seenNestedOpen)
 close(busyCache)
 
-// A late occupancy change after the first move must leave a recoverable batch.
+// A late failure must return the first item, without overwriting new files.
 var checks = 0
 do {
-    _ = try store.moveSpecialty([artifact, compiler]) { _ in
+    _ = try store.moveSpecialty([artifact, compiler], busy: { _ in
         checks += 1
         return checks == 4
-    }
+    })
     fatalError("Late use was missed")
 } catch {
-let partial = try store.specialtyReceipts().first!
-    precondition(!partial.inTrash && partial.remaining == 1 && partial.releasedBytes == nil)
-let restored = try store.restoreSpecialty(partial.id)
-    precondition(restored == 1)
+    let partial = try store.specialtyReceipts().first!
+    let stage = store.journal.appendingPathComponent(partial.batch.name)
+    try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stage.path)
+    func descriptorCount() -> Int { (0..<1024).filter { fcntl(Int32($0), F_GETFD) >= 0 }.count }
+    let before = descriptorCount()
+    for _ in 0..<8 {
+        let history = try store.specialtyHistory()
+        precondition(history.unreadable == 1)
+    }
+    let delta = descriptorCount() - before
+    try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stage.path)
+    print("late failure: remaining", partial.remaining, "leaked", delta)
+    precondition(delta == 0 && partial.remaining == 0 && partial.restored == 1)
+    let recovered = try Data(contentsOf: archive)
+    precondition(recovered == bytes)
+}
+let conflictArtifact = try store.specialtySnapshot(archive, kind: .ndk27)
+checks = 0
+do {
+    _ = try store.moveSpecialty([conflictArtifact, compiler], busy: { _ in
+        checks += 1
+        if checks == 4 { try Data("new".utf8).write(to: archive, options: .withoutOverwriting) }
+        return checks == 4
+    })
+    fatalError("missing conflict")
+} catch {
+    let kept = try Data(contentsOf: archive)
+    let receipt = try store.specialtyReceipts().first { $0.remaining == 1 }!
+    precondition(kept == Data("new".utf8) && !receipt.inTrash)
+    try files.removeItem(at: archive)
+    let count = try store.restoreSpecialty(receipt.id)
+    precondition(count == 1)
+}
+// Production supplies onIssue. A failed final handoff must also roll back
+// when individual errors are normally collected instead of thrown.
+let noTrash = CleanupStorage(source: input, trash: root.appendingPathComponent("absent"),
+                             journal: store.journal, usesSystemTrash: false)
+let pending = try store.specialtySnapshot(archive, kind: .ndk27)
+var held = [String]()
+do {
+    _ = try noTrash.moveSpecialty([pending], onIssue: { item, _, _ in held.append(item.id) }, busy: { _ in false })
+    fatalError("unavailable Trash accepted")
+} catch {
+    let original = try Data(contentsOf: archive)
+    precondition(held.isEmpty && original == bytes)
 }
 let cleanArchive = try store.specialtySnapshot(archive, kind: .ndk27)
 let batchBytes = cleanArchive.bytes + compiler.bytes
@@ -88,6 +129,21 @@ let original = try Data(contentsOf: archive)
 let finished = try store.specialtyReceipts().first { $0.id == id }!
 precondition(restoredLast == 1 && original == bytes)
 precondition(finished.remaining == 0 && finished.restored == 2 && finished.releasedBytes == nil)
+
+// A later user rename or rebuild must not erase a completed restore.
+let parked = input.appendingPathComponent("renamed.zip")
+try files.moveItem(at: archive, to: parked)
+let reopened = try store.specialtyReceipts().first { $0.id == id }!
+// Old pending markers must not be counted without an identity match.
+let marker = store.journal.appendingPathComponent(id.uuidString + "-0.restore")
+try Data("true".utf8).write(to: marker)
+let pendingOnly = try store.specialtyReceipts().first { $0.id == id }!
+precondition(pendingOnly.restored == 1)
+try files.moveItem(at: parked, to: archive)
+let legacy = try store.specialtyReceipts().first { $0.id == id }!
+precondition(legacy.restored == 2)
+print("restored after later rename", reopened.restored)
+precondition(reopened.restored == 2)
 
 let symlink = cache.appendingPathComponent("Linked.sdkstatcache")
 try files.createSymbolicLink(at: symlink, withDestinationURL: archive)
