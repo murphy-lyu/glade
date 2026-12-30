@@ -58,12 +58,7 @@ struct Panel: View {
                 rule
                 overviewPage
                 rule
-                if showingProject && showingProjectDetail {
-                    Text(L("项目盘点为只读"))
-                        .font(.system(size: 12)).foregroundStyle(muted)
-                        .frame(maxWidth: .infinity, minHeight: 25, alignment: .leading)
-                        .padding(.top, 8)
-                } else { footer.padding(.top, 11) }
+                footer.padding(.top, 11)
             }
             .opacity(showingCleanupHistory ? 0 : 1)
             .allowsHitTesting(!showingCleanupHistory)
@@ -681,7 +676,11 @@ struct Panel: View {
 
     private func projectSpaceSummary(_ report: ProjectSpaceReport) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(L("项目空间变化")).font(.system(size: 13, weight: .semibold))
+            HStack {
+                Text(L("项目空间变化")).font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text(L("项目盘点为只读")).font(.system(size: 11)).foregroundStyle(muted)
+            }
             if let change = report.change, let previousAt = report.previousAt {
                 Text(L("自 %@ · %@", previousAt.formatted(date: .abbreviated, time: .shortened),
                        change == 0 ? L("无变化") : (change > 0 ? "+" : "−") + sizeText(abs(change))))
@@ -1230,7 +1229,7 @@ struct Panel: View {
         if selectedAndroid != nil { return .android }
         if model.batch.count > 0 { return .trash }
         if model.report?.gradleBusy == true { return .retryGradle }
-        return model.report != nil || model.cleanupMessage != nil ? .rescan : .scan
+        return model.offersRescan ? .rescan : .scan
     }
 
     private var footerAction: some View {

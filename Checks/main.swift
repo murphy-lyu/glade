@@ -63,6 +63,21 @@ for path in paths {
 }
 print("PASS: Xcode paths, Gradle paths, protected samples, symlink exclusion protected session measurements and unchanged file bytes")
 
+try fm.removeItem(at: home.appendingPathComponent(expected[0]))
+try fm.removeItem(at: home.appendingPathComponent(expected[2]))
+try fm.removeItem(at: home.appendingPathComponent(sessions[0]))
+let afterGradleCleanup = try Scanner.refreshAfterCleanup(result, scope: .gradle, home: home)
+precondition(afterGradleCleanup.tools[0].bytes == result.tools[0].bytes)
+precondition(afterGradleCleanup.tools[1].bytes < result.tools[1].bytes)
+precondition(afterGradleCleanup.tools[1].candidates.count == 1)
+precondition(afterGradleCleanup.protectedSessions.map(\.bytes) == result.protectedSessions.map(\.bytes))
+let afterXcodeCleanup = try Scanner.refreshAfterCleanup(result, scope: .xcode, home: home)
+precondition(afterXcodeCleanup.tools[0].candidates.count == 1)
+precondition(afterXcodeCleanup.tools[1].candidates.count == 2)
+let afterAndroidCleanup = try Scanner.refreshAfterCleanup(result, scope: .disk, home: home)
+precondition(afterAndroidCleanup.tools.map(\.bytes) == result.tools.map(\.bytes))
+print("PASS: post-cleanup refresh updates only the affected inventory")
+
 let project = home.appendingPathComponent("project")
 let generated = project.appendingPathComponent(".local/output")
 try fm.createDirectory(at: generated, withIntermediateDirectories: true)

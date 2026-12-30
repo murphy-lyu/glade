@@ -36,6 +36,18 @@ struct ScanResult: Codable, Sendable {
 }
 
 enum Scanner {
+    enum CleanupScope {
+        case gradle, xcode, disk
+
+        var toolName: String? {
+            switch self {
+            case .gradle: return "Gradle"
+            case .xcode: return "Xcode"
+            case .disk: return nil
+            }
+        }
+    }
+
     private struct Usage {
         var bytes: Int64 = 0
         var files = 0
@@ -75,13 +87,22 @@ enum Scanner {
         ]
     }
 
-    static func refreshCapacity(_ previous: ScanResult,
+    static func refreshAfterCleanup(_ previous: ScanResult, scope: CleanupScope,
+                                    home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> ScanResult {
+        let tools = try previous.tools.map { tool in
+            guard tool.name == scope.toolName else { return tool }
+            return try scan(name: tool.name, roots: tool.roots, xcode: scope == .xcode)
+        }
+        return refreshCapacity(previous, tools: tools, home: home)
+    }
+
+    static func refreshCapacity(_ previous: ScanResult, tools: [ToolResult]? = nil,
                                 home: URL = FileManager.default.homeDirectoryForCurrentUser) -> ScanResult {
         let volume = try? FileManager.default.attributesOfFileSystem(forPath: home.path)
         return ScanResult(volumeName: previous.volumeName,
                           capacity: (volume?[.systemSize] as? NSNumber)?.int64Value ?? previous.capacity,
                           free: (volume?[.systemFreeSize] as? NSNumber)?.int64Value ?? previous.free,
-                          tools: previous.tools, protectedSessions: previous.protectedSessions)
+                          tools: tools ?? previous.tools, protectedSessions: previous.protectedSessions)
     }
 
     private enum SessionLayout {

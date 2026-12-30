@@ -124,7 +124,7 @@ private struct ProjectUsageLevel: Encodable {
 }
 
 @MainActor
-final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private let model: ScanModel
     private let scheduledChecks: ScheduledChecks
     let preferences: GladePreferences
@@ -207,6 +207,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
             }
         } else if debugDisplay != nil && fallback?.isVisible == true {
             fallback?.orderOut(nil)
+            model.dismissRescanOffer()
         } else if popover.isShown {
             popover.performClose(nil)
         } else {
@@ -291,6 +292,11 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         if let globalPopoverMonitor { NSEvent.removeMonitor(globalPopoverMonitor) }
         localPopoverMonitor = nil
         globalPopoverMonitor = nil
+        model.dismissRescanOffer()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        model.dismissRescanOffer()
     }
 
     private func makeHost() -> NSHostingController<Panel> {
@@ -341,6 +347,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         window.contentViewController = host
         window.setContentSize(Panel.size)
         window.isReleasedWhenClosed = false
+        window.delegate = self
         fallback = window
         return window
     }
@@ -370,6 +377,7 @@ final class ScanModel: ObservableObject {
     @Published private var cleanupActivity: CleanupActivity?
     @Published private(set) var cleanupMessage: String?
     @Published private(set) var cleanupHistoryMessage: String?
+    @Published private(set) var offersRescan = false
     var cleanupRunning: Bool { cleanupActivity != nil }
     var cleanupHistoryRunning: Bool { cleanupActivity == .history || cleanupActivity == .restore }
     var cleanupMoving: Bool { cleanupActivity == .move }
@@ -379,6 +387,7 @@ final class ScanModel: ObservableObject {
     var specialtyReadOnly: Bool { !specialtyReviewPaths.isEmpty }
     private let cleanup: CleanupStorage
     private var task: Task<Void, Never>?
+    private var rescanOfferExpiry: Task<Void, Never>?
     @Published private(set) var repositories: [GitRepository] = []
     @Published private(set) var repositoriesLoading = false
     @Published private(set) var repositoriesLimited = false
@@ -556,13 +565,14 @@ final class ScanModel: ObservableObject {
             if let current = result { result = Scanner.refreshCapacity(current) }
             removingRuntimes = false
             cleanupActivity = nil
+            offerRescanBriefly()
         }
     }
 
     func removeAndroidImage(_ item: DevelopmentCleanupItem) {
         guard !specialtyReadOnly, !cleanupRunning, !running, !developmentLoading,
               androidRecoveryItem == item.id, let recovery = androidRecovery else { return }
-        runCleanup(activity: .move) { _ in
+        runCleanup(activity: .move, refreshScope: .disk) { _ in
             let result = Result {
                 try AndroidImageRemoval.remove(item, recovery: recovery, home: FileManager.default.homeDirectoryForCurrentUser)
             }
@@ -580,7 +590,7 @@ final class ScanModel: ObservableObject {
 
     func restoreAndroidImage(_ receipt: AndroidImageRemoval.Receipt) {
         guard !specialtyReadOnly, !cleanupRunning, !running else { return }
-        runCleanup(activity: .restore) { _ in
+        runCleanup(activity: .restore, refreshScope: .disk) { _ in
             let result = Result { try AndroidImageRemoval.restore(receipt) }
             return (result, AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()))
         } finished: { result, receipts in
@@ -714,7 +724,7 @@ final class ScanModel: ObservableObject {
     func performCleanup() {
         let current = batch
         guard !specialtyReadOnly, !running, !cleanupRunning, current.count > 0 else { return }
-        runCleanup(activity: .move) { storage in
+        runCleanup(activity: .move, refreshScope: .disk) { storage in
             current.move(using: storage)
         } finished: { moved, problem in
             let message = L("已移到废纸篓 %@ 项。", moved.formatted())
@@ -759,7 +769,7 @@ final class ScanModel: ObservableObject {
     func restoreCleanup(_ receipt: CleanupReceipt) {
         guard !specialtyReadOnly, !running, !cleanupRunning else { return }
         cleanupHistoryMessage = nil
-        runCleanup(activity: .restore) { storage in
+        runCleanup(activity: .restore, refreshScope: receipt.plan.isXcode ? .xcode : .gradle) { storage in
             let outcome = try storage.restore(receipt)
             return (outcome, Result { try storage.history() })
         } finished: { outcome, receipts in
@@ -784,7 +794,7 @@ final class ScanModel: ObservableObject {
     }
 
     private func runCleanup<T: Sendable>(
-        activity: CleanupActivity,
+        activity: CleanupActivity, refreshScope: Scanner.CleanupScope? = nil,
         _ operation: @escaping @Sendable (CleanupStorage) throws -> T,
         finished: @escaping (T) -> Void
     ) {
@@ -795,7 +805,12 @@ final class ScanModel: ObservableObject {
         let previous = result
         let worker = Task.detached(priority: .utility) {
             let outcome = Result { try operation(service) }
-            let refreshed = (activity == .move || activity == .restore) ? previous.map { Scanner.refreshCapacity($0) } : nil
+            let refreshed: ScanResult?
+            if let refreshScope, let previous {
+                refreshed = try? Scanner.refreshAfterCleanup(previous, scope: refreshScope)
+            } else {
+                refreshed = nil
+            }
             return (outcome, refreshed)
         }
         Task {
@@ -807,13 +822,14 @@ final class ScanModel: ObservableObject {
                     cleanupMessage = error.localizedDescription
                 }
             }
-            if activity == .move || activity == .restore {
+            if refreshScope != nil || activity == .restore {
                 if let refreshed { result = refreshed }
                 clearCleanupSelection()
                 report = nil
                 developmentItems = nil
                 discardAndroidRecovery()
                 if activity == .restore { releasedBytes = nil }
+                offerRescanBriefly()
             }
             cleanupActivity = nil
         }
@@ -821,6 +837,7 @@ final class ScanModel: ObservableObject {
 
     func scan() {
         guard !running, !cleanupRunning, !scope.isEmpty else { return }
+        dismissRescanOffer()
         editScope()
         scanProgress = HomeScan.Progress()
         running = true
@@ -848,6 +865,22 @@ final class ScanModel: ObservableObject {
                 self.error = error.localizedDescription
             }
         }
+    }
+
+    private func offerRescanBriefly() {
+        rescanOfferExpiry?.cancel()
+        offersRescan = true
+        rescanOfferExpiry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) }
+            catch { return }
+            self?.dismissRescanOffer()
+        }
+    }
+
+    func dismissRescanOffer() {
+        rescanOfferExpiry?.cancel()
+        rescanOfferExpiry = nil
+        if offersRescan { offersRescan = false }
     }
 
     func cancel() { task?.cancel() }
