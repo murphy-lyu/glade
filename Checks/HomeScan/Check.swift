@@ -16,6 +16,22 @@ enum HomeScanCheck {
         try Data("Signature: 8a477f597d28d172789f06886806bc55\n".utf8).write(to: root.appendingPathComponent("caches/CACHEDIR.TAG"))
         try Data([3] + Array(repeating: 0, count: 16)).write(to: cache.appendingPathComponent("build-cache-1.lock"))
         try Data("test".utf8).write(to: root.appendingPathComponent("METADATA"))
+        // A file at a project or Gradle discovery level is not a failed directory read.
+        let discoveryHome = root.resolvingSymlinksInPath()
+        let project = discoveryHome.appendingPathComponent("Developer/Example")
+        let derived = discoveryHome.appendingPathComponent("Library/Developer/Xcode/DerivedData/Example")
+        let index = derived.appendingPathComponent("Index.noindex")
+        for dir in [project.appendingPathComponent(".gradle"), index] {
+            try files.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        for path in ["README.md", ".gradle/report.png", ".local"] {
+            try Data().write(to: project.appendingPathComponent(path))
+        }
+        try Data().write(to: derived.appendingPathComponent("info.plist"))
+        let discovery = SpecialtyInspection.discover(home: discoveryHome)
+        precondition(discovery.issues.isEmpty && discovery.paths.map(\.path) == [index.path])
+        let limited = SpecialtyInspection.discover(home: discoveryHome, directoryLimit: 2)
+        precondition(limited.paths.map(\.path) == [index.path] && limited.issues[project.path] != nil)
         let tar = Process()
         tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         let archive = root.appendingPathComponent("fixture.zip")
@@ -30,6 +46,19 @@ enum HomeScanCheck {
             try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -900)], ofItemAtPath: file.path)
         }
         precondition(ScanCategory.defaults == [.builds, .gradle, .archives, .caches])
+        actor Updates {
+            var values: [HomeScan.Progress] = []
+            func append(_ value: HomeScan.Progress) { values.append(value) }
+        }
+        let updates = Updates()
+        let _ = try await HomeScan.inspect([.gradle, .builds, .archives], storage: store, project: nil, review: [], home: root) {
+            await updates.append($0)
+        }
+        let steps = await updates.values
+        precondition(steps.map(\.active) == [.builds, .gradle, .archives, nil])
+        precondition(steps.map { $0.completed.count } == [0,1,2,3])
+        precondition(steps[1].snapshot.eligibleBytes == 0 && steps[2].snapshot.eligibleBytes > 0)
+        precondition(steps[3].snapshot.eligibleBytes == steps[2].snapshot.eligibleBytes)
         let none = try await HomeScan.inspect([.builds], storage: store, project: nil, review: [], home: root)
         precondition(none.plans.isEmpty && none.artifacts.isEmpty)
         var scan = try await HomeScan.inspect([.gradle], storage: store, project: nil, review: [], home: root)

@@ -55,12 +55,13 @@ enum AppleRuntimeCatalog {
         return items.map { item in
             guard item.canPreview, let identity = item.appleRuntime else { return item }
             var updated = item
+            updated.runtimeDownloadBytes = sizes?[identity]
             if let size = sizes?[identity] {
                 let formatted = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
                 updated.detail += " · " + L("Apple 索引列有同一构建和架构 · %@ · 完整下载待验证", formatted)
             } else {
                 updated.canPreview = false
-                updated.recommendation = L("保留：Apple 索引未能确认同一构建与架构。")
+                updated.recommendation += " · " + L("保留：Apple 索引未能确认同一构建与架构。")
             }
             return updated
         }

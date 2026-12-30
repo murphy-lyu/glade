@@ -123,11 +123,12 @@ enum SpecialtyInspection {
 
     struct Discovery {
         let paths: [URL]
-        let partial: Bool
+        var issues: [String: String] = [:]
     }
 
     static func discover(home: URL = FileManager.default.homeDirectoryForCurrentUser,
-                         project: URL? = nil, archives: Bool = true, xcode: Bool = true) -> Discovery {
+                         project: URL? = nil, archives: Bool = true, xcode: Bool = true,
+                         directoryLimit: Int = 10_000) -> Discovery {
         let files = FileManager.default
         let folders = [".local", ".build", ".gradle", "downloads", "download-cache"]
         let ignored: Set<String> = [".git", "node_modules", "vendor", "Pods", "SourcePackages",
@@ -138,30 +139,44 @@ enum SpecialtyInspection {
         // Automatic discovery stays outside macOS-protected user folders.
         // An explicitly opened project can still contribute its own directory.
         let roots = ["Developer", "IdeaProjects", "Projects"].map { home.appendingPathComponent($0, isDirectory: true) }
-        var partial = false
+        var issues: [String: String] = [:]
         var visited = Set<String>()
         var found: [URL: Int64] = [:]
 
-        func entries(_ directory: URL) -> [URL] {
+        func directoryExists(_ directory: URL) -> Bool {
             var info = stat()
             guard lstat(directory.path, &info) == 0 else {
-                if errno != ENOENT { partial = true }
-                return []
+                let code = errno
+                // Optional locations can be missing or have a regular file as a parent.
+                if code != ENOENT && code != ENOTDIR {
+                    issues[directory.path] = NSError(domain: NSPOSIXErrorDomain, code: Int(code)).localizedDescription
+                }
+                return false
             }
-            guard info.st_mode & S_IFMT == S_IFDIR, info.st_flags & UInt32(SF_DATALESS) == 0,
+            return info.st_mode & S_IFMT == S_IFDIR && info.st_flags & UInt32(SF_DATALESS) == 0
+        }
+
+        func entries(_ directory: URL) -> [URL] {
+            guard !Task.isCancelled, directoryExists(directory),
                   directory.resolvingSymlinksInPath().path == directory.path else { return [] }
-            guard let names = try? files.contentsOfDirectory(atPath: directory.path) else {
-                partial = true
+            do {
+                return try files.contentsOfDirectory(atPath: directory.path).sorted().map {
+                    directory.appendingPathComponent($0, isDirectory: false)
+                }
+            } catch {
+                issues[directory.path] = error.localizedDescription
                 return []
             }
-            return names.sorted().map { directory.appendingPathComponent($0) }
         }
 
         func inspect(_ directory: URL, depth: Int) {
             guard !Task.isCancelled, depth >= 0, !visited.contains(directory.path) else { return }
+            guard visited.count < directoryLimit else {
+                if directoryExists(directory) { issues[directory.path] = L("已达到目录扫描上限") }
+                return
+            }
             let children = entries(directory)
             guard !children.isEmpty else { return }
-            guard visited.count < 3500 else { partial = true; return }
             visited.insert(directory.path)
             let derived = children.contains { $0.lastPathComponent == "info.plist" }
             for child in children {
@@ -179,19 +194,21 @@ enum SpecialtyInspection {
             }
         }
 
+        // Check the standard cache location before exploring potentially large worktrees.
+        if xcode { inspect(home.appendingPathComponent("Library/Developer/Xcode/DerivedData"), depth: 1) }
         let projects = roots.flatMap { root in
-            let first = entries(root).filter { !$0.lastPathComponent.hasPrefix(".") && !packages.contains($0.pathExtension.lowercased()) }
+            let first = entries(root).filter { !$0.lastPathComponent.hasPrefix(".") && !packages.contains($0.pathExtension.lowercased()) && directoryExists($0) }
             let nested = first.flatMap { dir in
                 guard !files.fileExists(atPath: dir.appendingPathComponent(".git").path) else { return [URL]() }
-                return entries(dir).filter { !$0.lastPathComponent.hasPrefix(".") && !ignored.contains($0.lastPathComponent) }
+                return entries(dir).filter { !$0.lastPathComponent.hasPrefix(".") && !ignored.contains($0.lastPathComponent) && directoryExists($0) }
             }
             return [root] + first + nested
         } + [project].compactMap { $0 }
-        let worktrees = projects.flatMap { entries($0.appendingPathComponent(".worktrees")) }
+        let worktrees = projects.flatMap { entries($0.appendingPathComponent(".worktrees")).filter(directoryExists) }
 
         for root in projects + worktrees where archives {
             let gradle = root.appendingPathComponent(".gradle")
-            for child in entries(gradle) {
+            for child in entries(gradle) where directoryExists(child) {
                 inspect(child.appendingPathComponent("downloads"), depth: 1)
             }
         }
@@ -199,10 +216,9 @@ enum SpecialtyInspection {
             inspect(root, depth: 0)
             for name in folders { inspect(root.appendingPathComponent(name), depth: 3) }
         }
-        if xcode { inspect(home.appendingPathComponent("Library/Developer/Xcode/DerivedData"), depth: 1) }
         let ordered = found.sorted { lhs, rhs in lhs.value == rhs.value ? lhs.key.path < rhs.key.path : lhs.value > rhs.value }
-        if ordered.count > 24 { partial = true }
-        return Discovery(paths: ordered.prefix(24).map(\.key), partial: partial)
+        for entry in ordered.dropFirst(24) { issues[entry.key.path] = L("已达到本次核对上限（24 项）") }
+        return Discovery(paths: ordered.prefix(24).map(\.key), issues: issues)
     }
 
     static func expand(_ urls: [URL]) -> [URL] {

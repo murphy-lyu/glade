@@ -35,6 +35,7 @@ struct Panel: View {
     @SwiftUI.State private var showingAllProjects = false
     @SwiftUI.State private var projectFolder = 0
     @SwiftUI.State private var projectScrollRequest = false
+    @SwiftUI.State private var runtimeConfirmation: [DevelopmentCleanupItem] = []
     @SwiftUI.State private var androidRemovalItem: DevelopmentCleanupItem?
     @SwiftUI.State private var selectedAndroidID: String?
 
@@ -90,6 +91,15 @@ struct Panel: View {
         .task {
             if model.specialtyReadOnly && model.report == nil { model.scan() }
         }
+        .alert(L("移除所选模拟器运行时？"), isPresented: Binding(
+            get: { !runtimeConfirmation.isEmpty }, set: { if !$0 { runtimeConfirmation = [] } }
+        ), presenting: runtimeConfirmation.isEmpty ? nil : runtimeConfirmation) { items in
+            Button(L("移除运行时"), role: .destructive) { model.removeRuntimes(items) }
+            Button(L("取消"), role: .cancel) {}
+        } message: { items in
+            Text(items.map(\.title).joined(separator: "\n") + "\n\n" +
+                 L("不会删除模拟器设备数据。关联的模拟器和预览将不可用，需通过 Xcode 重新下载。此操作无法从清理记录恢复。"))
+        }
         .alert(L("卸载此 Android 系统镜像？"), isPresented: Binding(
             get: { androidRemovalItem != nil }, set: { if !$0 { androidRemovalItem = nil } }
         ), presenting: androidRemovalItem) { item in
@@ -105,7 +115,7 @@ struct Panel: View {
             ScrollView {
                 VStack(spacing: 0) {
                     if model.running {
-                        diskScanCard.padding(.vertical, 12)
+                        scanProgressList
                     } else {
                         if let result = model.result { specialtyDisk(result) }
                         if let report = model.report { metrics(report) }
@@ -195,8 +205,16 @@ struct Panel: View {
                     }
                 }
             }
-            if model.report?.partial == true {
-                Text(L("部分目录未能完整扫描，仅显示已核对的结果。")).font(.caption).foregroundStyle(muted)
+            if let issues = model.report?.discoveryIssues, !issues.isEmpty {
+                DisclosureGroup(L("%@ 处未完成扫描 · 查看原因", issues.count.formatted())) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(issues.keys.sorted(), id: \.self) { path in
+                            Text((path as NSString).abbreviatingWithTildeInPath)
+                                .textSelection(.enabled)
+                            Text(issues[path] ?? "").foregroundStyle(muted)
+                        }
+                    }.padding(.vertical, 6)
+                }.font(.caption).padding(10)
             }
             rule
         }
@@ -207,6 +225,7 @@ struct Panel: View {
         let ids = report?.ids(for: category) ?? []
         let checked = report == nil ? model.scope.contains(category) : !ids.isEmpty && ids.isSubset(of: model.selection)
         let bytes = report?.eligible(category) ?? 0
+        let removable = model.developmentItems?.filter(\.runtimeSelectable).compactMap(\.bytes).reduce(0, +) ?? 0
         let inspected = model.developmentItems?.filter { $0.kind == category.developmentKind }.compactMap(\.bytes).reduce(0, +) ?? 0
         return HStack(spacing: 10) {
             Button {
@@ -224,7 +243,9 @@ struct Panel: View {
                     if let report {
                         if !ids.isEmpty { Text(sizeText(bytes)).monospacedDigit() }
                         else if report.notices[category] != nil { Text(category == .gradle && report.gradleBusy ? L("缓存占用中") : L("查看原因")) }
-                        else if inspected > 0 { Text(L("保留 · %@", sizeText(inspected))) }
+                        else if category == .runtimes && removable > 0 {
+                            Text(L("选择移除 · %@", sizeText(removable)))
+                        } else if inspected > 0 { Text(L("保留 · %@", sizeText(inspected))) }
                         else if !report.files(for: category).isEmpty { Text(L("保留")) }
                         else { Text(L("无可清理项")) }
                     } else if category == .archives {
@@ -323,37 +344,76 @@ struct Panel: View {
         }
     }
 
-    private var diskScanCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 14) {
-                Image(systemName: "internaldrive")
-                    .font(.system(size: 25, weight: .medium))
-                    .foregroundStyle(muted)
-                    .frame(width: 30)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(L("正在盘点磁盘占用"))
-                        .font(.system(size: 16, weight: .semibold))
-                    Text(ScanCategory.allCases.filter { model.scope.contains($0) }.map(\.title).joined(separator: " · "))
-                        .font(.system(size: 12))
-                        .foregroundStyle(muted)
-                }
+    private var scanProgressList: some View {
+        let state = model.scanProgress
+        let categories = ScanCategory.allCases.filter { model.scope.contains($0) }
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "internaldrive").foregroundStyle(muted)
+                Text(L("正在扫描")).font(.system(size: 17, weight: .semibold))
+                Spacer()
+                Text(L("已完成 %@ / %@", String(state.completed.count), String(categories.count)))
+                    .font(.system(size: 12)).monospacedDigit().foregroundStyle(muted)
             }
-            DiskScanIndicator(reduceMotion: reduceMotion)
-                .frame(height: 3)
-                .accessibilityHidden(true)
+            .padding(.top, 16)
+            GeometryReader { geometry in
+                Capsule().fill(inset)
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(accent)
+                            .frame(width: geometry.size.width * CGFloat(state.completed.count) / CGFloat(max(1, categories.count)))
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: state.completed.count)
+                    }
+            }.frame(height: 3).padding(.vertical, 14)
+            ForEach(categories) { category in
+                scanProgressRow(category, state)
+                if category != categories.last { rule }
+            }
             Label(L("只读扫描"), systemImage: "lock")
                 .font(.system(size: 11)).foregroundStyle(muted)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 12)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background { cardSurface }
+    }
+
+    private func scanProgressRow(_ category: ScanCategory, _ state: HomeScan.Progress) -> some View {
+        let active = state.active == category
+        let complete = state.completed.contains(category)
+        let bytes = state.snapshot.eligible(category)
+        let items = state.snapshot.development.filter { $0.kind == category.developmentKind }
+        let held = items.compactMap(\.bytes).reduce(0, +)
+        return HStack(spacing: 10) {
+            categoryIcon(category)
+            Text(category.title).font(.system(size: 14, weight: active ? .semibold : .medium))
+            Spacer()
+            if active {
+                Text(L("正在核对"))
+                ProgressView().controlSize(.small).tint(accent).opacity(reduceMotion ? 0 : 1)
+            } else if complete {
+                if state.snapshot.notices[category] != nil {
+                    Text(category == .gradle && state.snapshot.gradleBusy ? L("缓存占用中") : L("需核对"))
+                } else if bytes > 0 { Text(sizeText(bytes)) }
+                else if held > 0 { Text(L("占用 %@", sizeText(held))) }
+                else if !state.snapshot.files(for: category).isEmpty { Text(L("保留")) }
+                else { Text(L("无可清理项")) }
+                Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold))
+            } else { Text(L("等待中")) }
+        }
+        .font(.system(size: 12)).monospacedDigit()
+        .foregroundStyle(active || complete ? primaryText : muted)
+        .padding(.horizontal, 10).frame(height: 46)
+        .background(active ? surface : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
     }
 
     private func developmentCleanupRow(_ item: DevelopmentCleanupItem) -> some View {
         HStack(alignment: .top, spacing: 14) {
             developmentCleanupDisclosure(item)
-            if canSelectAndroid(item) {
+            if item.runtimeSelectable {
+                checkBox(label: item.title, checked: model.runtimeSelection.contains(item.id),
+                         disabled: model.running || model.cleanupRunning || model.developmentLoading) {
+                    selectedAndroidID = nil
+                    model.toggleRuntime(item)
+                }
+            } else if canSelectAndroid(item) {
                 checkBox(label: L("选择 Android 系统镜像"), checked: selectedAndroidID == item.id,
                          disabled: model.running || model.cleanupRunning || model.developmentLoading) {
                     if selectedAndroidID == item.id { selectedAndroidID = nil }
@@ -372,6 +432,8 @@ struct Panel: View {
                 }
                 if let preview = item.xcodePreview {
                     XcodeBuildFileList(preview: preview)
+                } else if item.runtimeSelectable {
+                    Text(L("仅移除运行时，保留模拟器设备数据。需要时通过 Xcode 重新下载。"))
                 } else if item.canPreview && item.kind != .androidImage {
                     Text(L("清理尚未开放"))
                 }
@@ -1141,7 +1203,7 @@ struct Panel: View {
     }
 
     private enum FooterAction {
-        case scan, rescan, cancelScan, review, retryGradle, move, history, trash, android
+        case scan, rescan, cancelScan, review, retryGradle, move, history, trash, android, runtime
 
         var label: (title: String, icon: String) {
             switch self {
@@ -1153,6 +1215,7 @@ struct Panel: View {
             case .move: return (L("清理中…"), "trash")
             case .history: return (L("处理中…"), "arrow.clockwise")
             case .trash: return (L("移到废纸篓"), "trash")
+            case .runtime: return (L("移除运行时"), "externaldrive.badge.minus")
             case .android: return (L("卸载系统镜像…"), "externaldrive.badge.minus")
             }
         }
@@ -1163,6 +1226,7 @@ struct Panel: View {
         if model.cleanupMoving { return .move }
         if model.cleanupHistoryRunning { return .history }
         if model.cleanupRunning { return .review }
+        if !model.selectedRuntimes.isEmpty { return .runtime }
         if selectedAndroid != nil { return .android }
         if model.batch.count > 0 { return .trash }
         if model.report?.gradleBusy == true { return .retryGradle }
@@ -1173,16 +1237,17 @@ struct Panel: View {
         let action = currentFooterAction
         let reviewing = action == .review
         var label = action.label
+        if model.removingRuntimes { label.title = L("正在移除运行时…") }
         if action == .trash { label.title = L("清理 %@", sizeText(model.batch.bytes)) }
         let available: Bool
         switch action {
         case .review, .move, .history: available = false
-        case .android: available = !model.developmentLoading
+        case .android, .runtime: available = !model.developmentLoading
         case .scan, .rescan: available = !model.scope.isEmpty
         case .cancelScan, .trash, .retryGradle: available = true
         }
 
-        return Button(role: action == .trash || action == .android ? .destructive : nil) {
+        return Button(role: action == .trash || action == .android || action == .runtime ? .destructive : nil) {
             if let event = NSApp.currentEvent {
                 if event.type == .keyDown && event.isARepeat { return }
                 // Do not let a second click on the scan button cancel or trash.
@@ -1201,6 +1266,8 @@ struct Panel: View {
                 selectedAndroidID = nil; model.retryGradleCleanup()
             case .trash:
                 model.performCleanup()
+            case .runtime:
+                runtimeConfirmation = model.selectedRuntimes
             case .android:
                 androidRemovalItem = selectedAndroid
             case .review, .move, .history:
@@ -1242,7 +1309,14 @@ struct Panel: View {
             Image(systemName: "cylinder").font(.system(size: 24)).foregroundStyle(muted)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                if let image = selectedAndroid {
+                if model.removingRuntimes {
+                    Text(L("正在移除运行时…"))
+                } else if !model.selectedRuntimes.isEmpty {
+                    Text(L("已选 %@ 个运行时 · %@", model.selectedRuntimes.count.formatted(),
+                           sizeText(model.selectedRuntimes.compactMap(\.bytes).reduce(0, +))))
+                        .font(.system(size: 15, weight: .semibold))
+                    Text(L("保留设备数据 · 需重新下载才能使用")).font(.system(size: 11)).foregroundStyle(muted)
+                } else if let image = selectedAndroid {
                     Text(image.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
                     Text(L("Android 系统镜像")).font(.system(size: 11)).foregroundStyle(muted)
                 } else if model.cleanupMoving {
@@ -1259,7 +1333,9 @@ struct Panel: View {
                             .font(.system(size: 11)).foregroundStyle(muted)
                     }
                 } else if model.running {
-                    Text(L("正在扫描…")).font(.system(size: 13, weight: .medium)).foregroundStyle(muted)
+                    Text(L("已发现可清理空间")).font(.system(size: 11)).foregroundStyle(muted)
+                    Text(sizeText(model.scanProgress.snapshot.eligibleBytes))
+                        .font(.system(size: 16, weight: .semibold)).monospacedDigit()
                 } else if currentFooterAction == .review && showReviewProgress {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small).tint(muted).accessibilityHidden(true)

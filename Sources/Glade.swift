@@ -356,6 +356,7 @@ private func configuredHome(_ key: String) -> URL? {
 final class ScanModel: ObservableObject {
     @Published var result: ScanResult?
     @Published var running = false
+    @Published private(set) var scanProgress = HomeScan.Progress()
     @Published var error: String?
     @Published private(set) var scope: Set<ScanCategory>
     @Published private(set) var report: HomeScan?
@@ -515,6 +516,49 @@ final class ScanModel: ObservableObject {
         androidRecoveryError = nil
     }
 
+    @Published private(set) var runtimeSelection = Set<String>()
+    var selectedRuntimes: [DevelopmentCleanupItem] {
+        (developmentItems ?? []).filter { $0.runtimeSelectable && runtimeSelection.contains($0.id) }
+    }
+
+    func toggleRuntime(_ item: DevelopmentCleanupItem) {
+        guard item.runtimeSelectable, !running, !cleanupRunning, !specialtyReadOnly else { return }
+        selection.removeAll()
+        if !runtimeSelection.insert(item.id).inserted { runtimeSelection.remove(item.id) }
+    }
+
+    @Published private(set) var removingRuntimes = false
+
+    func removeRuntimes(_ items: [DevelopmentCleanupItem]) {
+        guard !running, !cleanupRunning, !specialtyReadOnly, !developmentLoading, !items.isEmpty, Set(items.map(\.id)) == runtimeSelection,
+              items.allSatisfy({ selected in selected.runtimeSelectable && developmentItems?.contains {
+                  $0.runtimeSelectable && $0.appleRuntime == selected.appleRuntime && $0.id == selected.id
+              } == true }) else { return }
+        removingRuntimes = true
+        cleanupActivity = .move
+        cleanupMessage = nil
+        releasedBytes = nil
+        let worker = Task.detached(priority: .userInitiated) {
+            let checked = try await AppleRuntimeCatalog.annotate(items)
+            guard checked.allSatisfy(\.runtimeSelectable) else {
+                throw CleanupError(L("保留：Apple 索引未能确认同一构建与架构。"))
+            }
+            return try AppleSimulatorRuntimes.remove(checked)
+        }
+        Task {
+            do {
+                let count = try await worker.value
+                cleanupMessage = L("已移除 %@ 个运行时。", count.formatted())
+            } catch { cleanupMessage = error.localizedDescription }
+            clearCleanupSelection()
+            report = nil
+            developmentItems = nil
+            if let current = result { result = Scanner.refreshCapacity(current) }
+            removingRuntimes = false
+            cleanupActivity = nil
+        }
+    }
+
     func removeAndroidImage(_ item: DevelopmentCleanupItem) {
         guard !specialtyReadOnly, !cleanupRunning, !running, !developmentLoading,
               androidRecoveryItem == item.id, let recovery = androidRecovery else { return }
@@ -618,7 +662,7 @@ final class ScanModel: ObservableObject {
     func editScope() {
         guard !running, !cleanupRunning else { return }
         discardAndroidRecovery()
-        selection.removeAll()
+        clearCleanupSelection()
         report = nil
         developmentItems = nil
         cleanupMessage = nil
@@ -637,11 +681,12 @@ final class ScanModel: ObservableObject {
         guard !running, !cleanupRunning, !specialtyReadOnly, let report, !ids.isEmpty else { return }
         let allowed = Set(scope.flatMap { report.ids(for: $0) })
         guard ids.isSubset(of: allowed) else { return }
+        runtimeSelection.removeAll()
         if ids.isSubset(of: selection) { selection.subtract(ids) }
         else { selection.formUnion(ids) }
     }
 
-    func clearCleanupSelection() { selection.removeAll() }
+    func clearCleanupSelection() { selection.removeAll(); runtimeSelection.removeAll() }
 
     func retryGradleCleanup() {
         guard report?.gradleBusy == true, !running, !cleanupRunning, !specialtyReadOnly else { return }
@@ -655,6 +700,7 @@ final class ScanModel: ObservableObject {
             case .success(let plan):
                 if !plan.entries.isEmpty {
                     scan.plans.append(plan)
+                    self.runtimeSelection.removeAll()
                     self.selection.insert(plan.source.path)
                 }
             case .failure(let error):
@@ -763,7 +809,7 @@ final class ScanModel: ObservableObject {
             }
             if activity == .move || activity == .restore {
                 if let refreshed { result = refreshed }
-                selection.removeAll()
+                clearCleanupSelection()
                 report = nil
                 developmentItems = nil
                 discardAndroidRecovery()
@@ -776,13 +822,19 @@ final class ScanModel: ObservableObject {
     func scan() {
         guard !running, !cleanupRunning, !scope.isEmpty else { return }
         editScope()
+        scanProgress = HomeScan.Progress()
         running = true
         let categories = scope, storage = cleanup, root = projectRoot, review = specialtyReviewPaths
+        let publish: @MainActor @Sendable (HomeScan.Progress) -> Void = { [weak self] state in
+            self?.scanProgress = state
+        }
         let worker = Task.detached(priority: .utility) {
-            try await HomeScan.inspect(categories, storage: storage, project: root, review: review)
+            try await HomeScan.inspect(categories, storage: storage, project: root, review: review) { state in
+                await publish(state)
+            }
         }
         task = Task {
-            defer { running = false }
+            defer { running = false; scanProgress = HomeScan.Progress() }
             do {
                 let scanned = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 try Task.checkCancellation()

@@ -33,7 +33,7 @@ struct HomeScan: Sendable {
     var development: [DevelopmentCleanupItem] = []
     var notices: [ScanCategory: String] = [:]
     var gradleBusy = false
-    var partial = false
+    var discoveryIssues: [String: String] = [:]
 
     func plans(for category: ScanCategory) -> [CleanupPlan] {
         plans.filter { ($0.isXcode ? ScanCategory.builds : .gradle) == category }
@@ -60,57 +60,89 @@ struct HomeScan: Sendable {
                   files: artifacts.compactMap(\.artifact).filter { selection.contains($0.id) })
     }
 
+    struct Progress: Sendable {
+        var active: ScanCategory?
+        var completed: Set<ScanCategory> = []
+        var snapshot = HomeScan()
+    }
+
     static func inspect(_ scope: Set<ScanCategory>, storage: CleanupStorage, project: URL?,
-                        review: [URL], home: URL = FileManager.default.homeDirectoryForCurrentUser) async throws -> Self {
+                        review: [URL], home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                        progress: @Sendable (Progress) async -> Void = { _ in }) async throws -> Self {
         var scan = Self()
-        if review.isEmpty {
-            if scope.contains(.gradle), FileManager.default.fileExists(atPath: storage.source.path) {
-                do {
-                    let plan = try storage.preview()
-                    if !plan.entries.isEmpty { scan.plans.append(plan) }
-                } catch is GradleCacheBusy {
-                    scan.gradleBusy = true
-                    scan.notices[.gradle] = GradleCacheBusy().localizedDescription
-                } catch { scan.notices[.gradle] = error.localizedDescription }
+        var status = Progress()
+        var discovery: SpecialtyInspection.Discovery?
+        for category in ScanCategory.allCases where scope.contains(category) {
+            try Task.checkCancellation()
+            status.active = category
+            await progress(status)
+            if category == .archives || category == .caches {
+                if discovery == nil {
+                    discovery = review.isEmpty
+                        ? SpecialtyInspection.discover(home: home, project: project,
+                            archives: scope.contains(.archives), xcode: scope.contains(.caches))
+                        : SpecialtyInspection.Discovery(paths: SpecialtyInspection.expand(review))
+                }
+                if let discovery {
+                    let paths = discovery.paths.filter {
+                        ($0.pathExtension.lowercased() == "zip") == (category == .archives)
+                    }
+                    scan.discoveryIssues = discovery.issues
+                    scan.artifacts += try await verify(paths, readOnly: !review.isEmpty)
+                }
+            } else if review.isEmpty, category == .gradle {
+                if FileManager.default.fileExists(atPath: storage.source.path) {
+                    do {
+                        let plan = try storage.preview()
+                        if !plan.entries.isEmpty { scan.plans.append(plan) }
+                    } catch is GradleCacheBusy {
+                        scan.gradleBusy = true
+                        scan.notices[.gradle] = GradleCacheBusy().localizedDescription
+                    } catch { scan.notices[.gradle] = error.localizedDescription }
+                }
+            } else if review.isEmpty, let kind = category.developmentKind {
+                let items = try await DevelopmentCleanupInventory.scan(home: home, kinds: [kind])
+                scan.development += items
+                for item in items where item.xcodePreview != nil {
+                    try Task.checkCancellation()
+                    do {
+                        guard try !storage.xcodeIsBusy() else {
+                            scan.notices[.builds] = L("请先退出 Xcode 并结束命令行构建，再操作这一批。")
+                            break
+                        }
+                        let plan = try storage.previewXcode(at: URL(fileURLWithPath: item.path, isDirectory: true))
+                        if !plan.entries.isEmpty { scan.plans.append(plan) }
+                    } catch { scan.notices[.builds] = error.localizedDescription }
+                }
             }
             try Task.checkCancellation()
-            scan.development = try await DevelopmentCleanupInventory.scan(home: home, kinds: Set(scope.compactMap(\.developmentKind)))
-            for item in scan.development where item.xcodePreview != nil {
-                try Task.checkCancellation()
-                do {
-                    guard try !storage.xcodeIsBusy() else {
-                        scan.notices[.builds] = L("请先退出 Xcode 并结束命令行构建，再操作这一批。")
-                        break
-                    }
-                    let plan = try storage.previewXcode(at: URL(fileURLWithPath: item.path, isDirectory: true))
-                    if !plan.entries.isEmpty { scan.plans.append(plan) }
-                } catch { scan.notices[.builds] = error.localizedDescription }
-            }
+            status.completed.insert(category)
+            status.snapshot = scan
         }
-        try Task.checkCancellation()
-        guard scope.contains(.archives) || scope.contains(.caches) else { return scan }
-        let discovery = review.isEmpty
-            ? SpecialtyInspection.discover(home: home, project: project, archives: scope.contains(.archives), xcode: scope.contains(.caches))
-            : SpecialtyInspection.Discovery(paths: SpecialtyInspection.expand(review), partial: false)
-        scan.partial = discovery.partial
+        status.active = nil
+        await progress(status)
+        return scan
+    }
+
+    private static func verify(_ urls: [URL], readOnly: Bool) async throws -> [SpecialtyCandidate] {
+        var rows: [SpecialtyCandidate] = []
         var seen = Set<String>()
-        let paths = discovery.paths.filter { seen.insert($0.standardizedFileURL.path).inserted }
+        let paths = urls.filter { seen.insert($0.standardizedFileURL.path).inserted }
         await withTaskGroup(of: SpecialtyCandidate?.self) { group in
             var pending = paths.makeIterator()
             func enqueue() {
                 guard !Task.isCancelled, let path = pending.next() else { return }
-                group.addTask { await SpecialtyInspection.candidate(at: path, readOnly: !review.isEmpty) }
+                group.addTask { await SpecialtyInspection.candidate(at: path, readOnly: readOnly) }
             }
             enqueue()
             enqueue()
             for await row in group {
-                if let row { scan.artifacts.append(row) }
+                if let row { rows.append(row) }
                 enqueue()
             }
         }
         try Task.checkCancellation()
-        scan.artifacts.sort { $0.id < $1.id }
-        return scan
+        return rows.sorted { $0.id < $1.id }
     }
 }
 

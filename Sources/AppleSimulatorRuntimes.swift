@@ -3,7 +3,6 @@ import Foundation
 
 enum AppleSimulatorRuntimes {
     private static let storagePath = "/Library/Developer/CoreSimulator"
-    private static let minimumIdleDays = 60
 
     struct PreviewIdentity: Codable, Hashable, Sendable {
         let uuid: UUID
@@ -133,12 +132,16 @@ enum AppleSimulatorRuntimes {
     }
 
     static func scan() throws -> [DevelopmentCleanupItem] {
-        let sets = DeviceSets.discover(home: FileManager.default.homeDirectoryForCurrentUser,
-                                       environment: ProcessInfo.processInfo.environment)
-        return try scan(sets: sets, request: command)
+        try scan(target: nil)
     }
 
-    static func scan(now: Date = Date(), sets: DeviceSets = .init(), request: ([String], Bool) throws -> Data?) throws -> [DevelopmentCleanupItem] {
+    private static func scan(target: UUID?) throws -> [DevelopmentCleanupItem] {
+        let sets = DeviceSets.discover(home: FileManager.default.homeDirectoryForCurrentUser,
+                                       environment: ProcessInfo.processInfo.environment)
+        return try scan(sets: sets, target: target, request: command)
+    }
+
+    static func scan(now: Date = Date(), sets: DeviceSets = .init(), target: UUID? = nil, request: ([String], Bool) throws -> Data?) throws -> [DevelopmentCleanupItem] {
         let listing = try request(["list", "-j"], false)
         guard let listing else {
             return [notice(L("未能读取 CoreSimulator 的运行时和设备清单，保留全部运行时。"))]
@@ -162,7 +165,7 @@ enum AppleSimulatorRuntimes {
             return line.hasPrefix("delete (") && line.contains("[--dry-run]")
         } == true
         return try items.map { item in
-            guard item.canPreview else { return item }
+            guard item.canPreview, target == nil || item.appleRuntime?.uuid == target else { return item }
             var updated = item
             if dryRunSupported, let identity = item.appleRuntime,
                let output = try request(["runtime", "delete", identity.uuid.uuidString, "--dry-run"], false),
@@ -187,11 +190,9 @@ enum AppleSimulatorRuntimes {
             return [notice(L("CoreSimulator 清单不完整或格式未知，保留全部运行时。"))]
         }
         let allImages = imagesData.flatMap { try? decoder.decode([String: RuntimeImage].self, from: $0) }
-        let runtimesByFamily = Dictionary(grouping: listing.runtimes, by: family)
         let bundleCounts = Dictionary(grouping: listing.runtimes, by: \.bundlePath)
         let identifierCounts = Dictionary(grouping: listing.runtimes, by: \.identifier)
         let formatter = ISO8601DateFormatter()
-        let idleBefore = now.addingTimeInterval(-Double(minimumIdleDays) * 86_400)
 
         var items = listing.runtimes.map { runtime in
             let defaultDevices = listing.devices[runtime.identifier] ?? []
@@ -234,17 +235,9 @@ enum AppleSimulatorRuntimes {
             }
             if !complete { lines.append(L("其他设备集核对不完整")) }
             let detail = lines.joined(separator: " · ")
-            let availableSameFamily = (runtimesByFamily[family(runtime)] ?? []).filter(\.isAvailable)
-            let hasNewer = availableSameFamily.contains {
-                $0.version.compare(runtime.version, options: .numeric) == .orderedDescending
-            }
             let decision: (String, Bool)
             if devices.contains(where: { $0.state != "Shutdown" }) {
                 decision = (L("保留：有设备正在运行，或设备状态无法确认。"), false)
-            } else if !devices.isEmpty {
-                let reason = devices.count == 1 ? L("保留：有 1 台设备依赖此版本。")
-                    : L("保留：有 %@ 台设备依赖此版本。", String(describing: devices.count))
-                decision = (reason, false)
             } else if !complete {
                 decision = (L("保留：无法完整核对已知的其他设备集。"), false)
             } else if (imageMatches?.count ?? 0) > 1 || bundleCounts[runtime.bundlePath]?.count != 1
@@ -252,20 +245,18 @@ enum AppleSimulatorRuntimes {
                 decision = (L("保留：运行时身份有重叠，无法确认独立移除范围。"), false)
             } else if !runtime.isAvailable || preview == nil || image?.deletable != true || image?.state != "Ready" {
                 decision = (L("保留：无法确认 Xcode 可单独管理此运行时。"), false)
-            } else if !hasNewer {
-                decision = (L("保留：该平台和设备变体暂无可用的更新运行时。"), false)
-            } else if lastUse == nil {
-                decision = (L("保留：无法核对最近使用时间。"), false)
-            } else if let lastUse, lastUse >= idleBefore {
-                decision = (L("保留：最近 %@ 天内使用过。", String(describing: minimumIdleDays)), false)
+            } else if let path = image?.path, path.hasPrefix("/"), (image?.sizeBytes ?? 0) > 0,
+                      allImages?.values.filter({ $0.path == path }).count == 1 {
+                decision = (devices.isEmpty ? L("无关联模拟器") :
+                    L("关联 %@ 台模拟器 · 均已关机", devices.count.formatted()), true)
             } else {
-                decision = (L("可核查：已检查的设备集无引用，已超过 %@ 天未用。仍须确认同一构建可重新下载，移除入口未开放。", String(describing: minimumIdleDays)), true)
+                decision = (L("保留：运行时身份有重叠，无法确认独立移除范围。"), false)
             }
             let path = image?.path.flatMap { $0.hasPrefix("/") ? $0 : nil } ?? runtime.bundlePath
             return DevelopmentCleanupItem(kind: .appleRuntime, title: title, detail: detail,
                                           path: path.hasPrefix("/") ? path : storagePath,
                                           bytes: image?.sizeBytes.flatMap { $0 >= 0 ? $0 : nil },
-                                          recommendation: decision.0, canPreview: decision.1, appleRuntime: preview)
+                                          recommendation: decision.0, canPreview: decision.1, appleRuntime: preview, simulatorCount: devices.count)
         }
 
         var displayed = Set(items.map(\.path))
@@ -281,14 +272,62 @@ enum AppleSimulatorRuntimes {
         return items.isEmpty ? [notice(L("CoreSimulator 未报告已安装的运行时。"))] : items
     }
 
-    private static func family(_ runtime: Runtime) -> String {
-        guard let platform = runtime.platform else { return runtime.identifier }
-        let prefix = "com.apple.CoreSimulator.SimRuntime.\(platform)-\(runtime.version.replacingOccurrences(of: ".", with: "-"))"
-        if runtime.identifier == prefix { return platform }
-        if runtime.identifier.hasPrefix(prefix + "-") {
-            return platform + runtime.identifier.dropFirst(prefix.count)
+    private static func confirmShutdown(_ target: PreviewIdentity, count: Int?) throws {
+        let sets = DeviceSets.discover(home: FileManager.default.homeDirectoryForCurrentUser,
+                                       environment: ProcessInfo.processInfo.environment)
+        let changed = CleanupError(L("运行时或设备状态已变化，请重新扫描。"))
+        guard sets.complete, let data = try command(["runtime", "list", "-j"], readHelp: false),
+              let images = try? JSONDecoder().decode([String: RuntimeImage].self, from: data),
+              let image = images.first(where: { UUID(uuidString: $0.key) == target.uuid })?.value,
+              image.state == "Ready", image.build == target.build, image.deletable == true,
+              let identifier = image.runtimeIdentifier else { throw changed }
+        var devices: [Device] = []
+        for prefix in sets.paths.map({ ["--set", $0.path] }) + [[]] {
+            guard let data = try command(prefix + ["list", "devices", "-j"], readHelp: false),
+                  let listing = try? JSONDecoder().decode(Devices.self, from: data) else { throw changed }
+            devices += listing.devices[identifier] ?? []
         }
-        return runtime.identifier
+        guard devices.count == count, devices.allSatisfy({ $0.state == "Shutdown" }) else { throw changed }
+    }
+
+    // Never pass a name, a family, or a wildcard to simctl. Re-read the device
+    // sets and dry-run the exact image immediately before each system operation.
+    static func remove(_ selected: [DevelopmentCleanupItem],
+                       refresh: (UUID) throws -> [DevelopmentCleanupItem] = { try scan(target: $0) },
+                       confirm: (PreviewIdentity, Int?) throws -> Void = confirmShutdown,
+                       busy: () throws -> Bool = CleanupStorage.personal.xcodeIsBusy,
+                       request: ([String], Bool) throws -> Data? = command) throws -> Int {
+        let ids = selected.compactMap { $0.appleRuntime?.uuid }
+        guard !ids.isEmpty, Set(ids).count == selected.count, selected.allSatisfy(\.runtimeSelectable) else {
+            throw CleanupError(L("运行时清单已变化，请重新扫描。"))
+        }
+        var removed = 0
+        for item in selected {
+            do {
+                guard let target = item.appleRuntime else { throw CleanupError(L("运行时清单已变化，请重新扫描。")) }
+                let current = try refresh(target.uuid).filter { $0.appleRuntime?.uuid == target.uuid }
+                guard current.count == 1, let match = current.first, match.canPreview,
+                      match.appleRuntime == target, match.path == item.path,
+                      match.simulatorCount == item.simulatorCount, match.bytes == item.bytes else {
+                    throw CleanupError(L("运行时或设备状态已变化，请重新扫描。"))
+                }
+                try confirm(target, item.simulatorCount)
+                guard try !busy() else { throw CleanupError(L("请先退出 Xcode 并结束命令行构建，再操作这一批。")) }
+                let key = target.uuid.uuidString
+                guard try request(["runtime", "delete", key], false) != nil,
+                      let data = try request(["runtime", "list", "-j"], false),
+                      let images = try? JSONDecoder().decode([String: RuntimeImage].self, from: data),
+                      images.allSatisfy({ UUID(uuidString: $0.key) != target.uuid &&
+                          $0.value.identifier.flatMap(UUID.init(uuidString:)) != target.uuid && $0.value.path != item.path }) else {
+                    throw CleanupError(L("未能确认移除结果，请重新扫描。"))
+                }
+                removed += 1
+            } catch {
+                if removed == 0 { throw error }
+                throw CleanupError(L("已移除 %@ 个运行时。", removed.formatted()) + " " + error.localizedDescription)
+            }
+        }
+        return removed
     }
 
     private static func notice(_ explanation: String) -> DevelopmentCleanupItem {
@@ -315,7 +354,7 @@ enum AppleSimulatorRuntimes {
         command.standardError = readHelp ? output : FileHandle.nullDevice
         command.terminationHandler = { _ in completed.signal() }
         do { try command.run() } catch { return nil }
-        let deadline = DispatchTime.now() + 8
+        let deadline = DispatchTime.now() + (arguments.starts(with: ["runtime", "delete"]) ? 60 : 15)
         while completed.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
             if Task.isCancelled || DispatchTime.now() >= deadline {
                 if command.isRunning { _ = kill(command.processIdentifier, SIGKILL) }
@@ -325,6 +364,7 @@ enum AppleSimulatorRuntimes {
         }
         try Task.checkCancellation()
         guard command.terminationStatus == 0 else { return nil }
+        if arguments.count == 3 && arguments.starts(with: ["runtime", "delete"]) { return Data() }
         let input = try FileHandle(forReadingFrom: file)
         defer { try? input.close() }
         guard let data = try input.read(upToCount: 2_000_001), data.count <= 2_000_000 else { return nil }

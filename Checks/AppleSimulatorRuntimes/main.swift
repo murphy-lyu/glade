@@ -22,9 +22,9 @@ let time = ISO8601DateFormatter().date(from: "2026-12-18T00:00:00Z")!
 let results = AppleSimulatorRuntimes.inspect(listing: inventory, images: images, now: time)
 precondition(results.count == 4)
 precondition(results.map(\.bytes) == [100, 200, 300, 400])
-precondition(results.filter(\.canPreview).map(\.path) == ["/images/older"])
-precondition(results[1].recommendation.contains("1 台设备"))
-precondition(!results[3].canPreview && results[3].recommendation.contains("设备变体"))
+precondition(results.filter(\.canPreview).map(\.path) == ["/images/older", "/images/variant"])
+precondition(results[1].simulatorCount == 1 && !results[1].canPreview)
+precondition(results[3].canPreview && !results[3].runtimeSelectable)
 let identity = results[0].appleRuntime!
 let commandOutput = "Would delete P: 2B193A55-2ED6-4F14-AF85-59D692B85450 iOS (17.0 - 21A) (Ready)"
 precondition(identity.matchesDryRun(Data((commandOutput + "\n").utf8)))
@@ -68,7 +68,7 @@ precondition(withDuplicate[0].recommendation.contains("运行时身份有重叠"
 let unprovenUsage = Data(String(decoding: images, as: UTF8.self)
     .replacingOccurrences(of: "2026-01-01T00:00:00Z", with: "0001-01-01T00:00:00Z").utf8)
 precondition(AppleSimulatorRuntimes.inspect(listing: inventory, images: unprovenUsage, now: time)
-    .allSatisfy { !$0.canPreview })
+    .allSatisfy { !$0.runtimeSelectable })
 
 func review(dryRunHelp: Bool, devices: Data = inventory) throws -> ([DevelopmentCleanupItem], [[String]]) {
     var commands: [[String]] = []
@@ -81,6 +81,8 @@ func review(dryRunHelp: Bool, devices: Data = inventory) throws -> ([Development
             precondition(includesHelp)
             let help = dryRunHelp ? "delete (<identifier>|--outdated) [--dry-run]" : "delete (<identifier>|--outdated)"
             return Data(help.utf8)
+        case ["runtime", "delete", results[3].appleRuntime!.uuid.uuidString, "--dry-run"]:
+            return Data("Would delete P: FDCFF44C-4161-4462-9265-1123E48E214B iOS (18.0 - 22B) (Ready)".utf8)
         case ["runtime", "delete", identity.uuid.uuidString, "--dry-run"]:
             precondition(!includesHelp)
             return Data(commandOutput.utf8)
@@ -91,13 +93,52 @@ func review(dryRunHelp: Bool, devices: Data = inventory) throws -> ([Development
 }
 let supported = try review(dryRunHelp: true)
 precondition(supported.0[0].canPreview && supported.0[0].detail.contains("系统预演"))
-precondition(supported.1.last == ["runtime", "delete", identity.uuid.uuidString, "--dry-run"])
+precondition(supported.1.contains(["runtime", "delete", identity.uuid.uuidString, "--dry-run"]))
 let unsupported = try review(dryRunHelp: false)
 precondition(!unsupported.0[0].canPreview && !unsupported.1.contains(where: { $0.contains("delete") }))
 let occupied = Data(String(decoding: inventory, as: UTF8.self).replacingOccurrences(of: "\"devices\":{", with:
     "\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-17-0\":[{\"state\":\"Shutdown\"}],").utf8)
 let protected = try review(dryRunHelp: true, devices: occupied)
-precondition(protected.1 == [["list", "-j"], ["runtime", "list", "-j"]])
+precondition(protected.0[0].canPreview && protected.0[0].recommendation.contains("关联 1 台模拟器"))
+let booted = try review(dryRunHelp: true, devices: Data(String(decoding: occupied, as: UTF8.self)
+    .replacingOccurrences(of: "Shutdown", with: "Booted").utf8))
+precondition(!booted.0[0].canPreview)
+var selected = protected.0[0]
+selected.runtimeDownloadBytes = 700
+var variant = protected.0[3]
+variant.runtimeDownloadBytes = 900
+func verifyBlocked(_ stale: [DevelopmentCleanupItem], busy: Bool = false) {
+    do {
+        _ = try AppleSimulatorRuntimes.remove([selected], refresh: { _ in stale }, confirm: { _,_ in }, busy: { busy },
+            request: { _,_ in fatalError("Blocked action reached simctl") })
+        fatalError("Unexpected success")
+    } catch { precondition(error is CleanupError) }
+}
+verifyBlocked(booted.0)
+verifyBlocked(protected.0, busy: true)
+verifyBlocked(unsupported.0)
+verifyBlocked([variant])
+verifyBlocked(supported.0)
+do {
+    _ = try AppleSimulatorRuntimes.remove([selected], refresh: { _ in protected.0 },
+        confirm: { _,_ in throw CleanupError("late boot") }, busy: { false },
+        request: { _,_ in fatalError("Device booted after dry run") })
+    fatalError("Expected late boot guard")
+} catch { precondition(error.localizedDescription == "late boot") }
+var attempted: [[String]] = []
+let count = try AppleSimulatorRuntimes.remove([selected, variant], refresh: { _ in protected.0 }, confirm: { _,_ in }, busy: { false }) { args,_ in
+    if args == ["runtime", "list", "-j"] { return Data("{}".utf8) }
+    attempted.append(args)
+    return Data()
+}
+precondition(count == 2 && attempted == [selected, variant].map { ["runtime", "delete", $0.appleRuntime!.uuid.uuidString] })
+do {
+    _ = try AppleSimulatorRuntimes.remove([selected], refresh: { _ in protected.0 }, confirm: { _,_ in }, busy: { false }) { args,_ in
+        args == ["runtime", "list", "-j"] ? images : Data()
+    }
+    fatalError("Still-installed runtime reported removed")
+} catch { precondition(error is CleanupError) }
+
 
 let custom = URL(fileURLWithPath: "/path/to/isolated device set", isDirectory: true)
 func reviewCustomSet(_ response: Data?) throws -> [DevelopmentCleanupItem] {
@@ -106,14 +147,16 @@ func reviewCustomSet(_ response: Data?) throws -> [DevelopmentCleanupItem] {
         case ["list", "-j"]: return inventory
         case ["runtime", "list", "-j"]: return images
         case ["--set", custom.path, "list", "devices", "-j"]: return response
-        default: fatalError("An unverified or referenced device set must stop before the removal preview")
+        case ["help", "runtime"]: return Data("delete (<identifier>) [--dry-run]".utf8)
+        case ["runtime", "delete", identity.uuid.uuidString, "--dry-run"]: return Data(commandOutput.utf8)
+        default: return nil
         }
     }
 }
 let extra = try reviewCustomSet(Data("""
 {"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-17-0":[{"state":"Shutdown"}]}}
 """.utf8))
-precondition(!extra[0].canPreview && extra[0].detail.contains("1 条引用"))
+precondition(extra[0].canPreview && extra[0].detail.contains("1 条引用"))
 let unreadable = try reviewCustomSet(nil)
 precondition(!unreadable[0].canPreview && unreadable[0].recommendation.contains("无法完整核对"))
 let invalid = try reviewCustomSet(Data("{}".utf8))
@@ -153,4 +196,4 @@ if let path = CommandLine.arguments.dropFirst().first {
     precondition(matches?.count == 2)
     print("PASS: official Apple index identifies both installed iOS 27.2 ARM64 builds uniquely")
 }
-print("PASS: runtime image identity, old review candidate, device/variant retention and incomplete evidence")
+print("PASS: runtime image identity, manual selection, shutdown, build and late-use guards, scoped removal and incomplete evidence")

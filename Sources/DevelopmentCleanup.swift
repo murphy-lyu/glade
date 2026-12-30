@@ -27,6 +27,12 @@ struct DevelopmentCleanupItem: Codable, Identifiable, Sendable {
     var androidRecoverySource: AndroidImageCatalog.Archive? = nil
     var appleRuntime: AppleSimulatorRuntimes.PreviewIdentity? = nil
 
+    var simulatorCount: Int? = nil
+    var runtimeDownloadBytes: Int64? = nil
+    var runtimeSelectable: Bool {
+        kind == .appleRuntime && canPreview && appleRuntime != nil && runtimeDownloadBytes != nil
+    }
+
     var id: String { kind.rawValue + ":" + path }
 }
 
