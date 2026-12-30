@@ -16,12 +16,15 @@ struct ProjectUsage: Sendable {
         var children: [Int] = []
         var largestFiles: [Row] = []
         var fileCount = 0
+        var markers: Set<String> = []
+        var packageCount = 0
     }
 
     let folders: [Folder]
     let skipped: Int
     let reachedLimit: Bool
     let incomplete: Bool
+    let identity: String
     var isPartial: Bool { reachedLimit || incomplete }
 
     func rows(in index: Int) -> [Row] {
@@ -43,6 +46,7 @@ struct ProjectUsage: Sendable {
         }
 
         let device = info.st_dev
+        let identity = "\(device):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
         let fm = FileManager.default
         var folders = [Folder(url: root, parent: nil, bytes: Int64(info.st_blocks) * 512)]
         var identities = [info.st_ino]
@@ -98,7 +102,12 @@ struct ProjectUsage: Sendable {
                     folders.append(Folder(url: childURL, parent: index, bytes: bytes))
                     identities.append(info.st_ino)
                 case S_IFREG:
+                    let name = url.lastPathComponent
+                    if Self.markers.contains(name) { folders[index].markers.insert(name) }
                     if info.st_nlink > 1 && !links.insert(info.st_ino).inserted { continue }
+                    if ["apk", "aab", "aar", "ipa", "dmg"].contains(url.pathExtension.lowercased()) {
+                        folders[index].packageCount += 1
+                    }
                     folders[index].bytes += bytes
                     folders[index].fileCount += 1
                     let row = Row(name: url.lastPathComponent, bytes: bytes, folder: nil)
@@ -120,8 +129,15 @@ struct ProjectUsage: Sendable {
                 folders[parent].bytes += folders[child].bytes
             }
         }
-        return ProjectUsage(folders: folders, skipped: skipped, reachedLimit: reachedLimit, incomplete: incomplete)
+        return ProjectUsage(folders: folders, skipped: skipped, reachedLimit: reachedLimit,
+                            incomplete: incomplete, identity: identity)
     }
+
+    private static let markers: Set<String> = [
+        ".git", "config.ini", "system.img", "product.img", "userdata.img", "package.xml",
+        "source.properties", "package.json", "package-lock.json", "pnpm-lock.yaml",
+        "yarn.lock", "bun.lock", "bun.lockb", "Info.plist", "mapping.txt"
+    ]
 
     private static func largerFirst(_ lhs: Row, _ rhs: Row) -> Bool {
         lhs.bytes == rhs.bytes ? lhs.name < rhs.name : lhs.bytes > rhs.bytes

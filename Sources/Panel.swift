@@ -66,7 +66,14 @@ struct Panel: View {
                 rule
                 overviewPage
                 rule
-                footer.padding(.top, 11)
+                if showingProject && showingProjectDetail {
+                    Text(L("项目盘点为只读"))
+                        .font(.system(size: 12)).foregroundStyle(muted)
+                        .frame(maxWidth: .infinity, minHeight: 25, alignment: .leading)
+                        .padding(.top, 8)
+                } else {
+                    footer.padding(.top, 11)
+                }
             }
             .opacity(showingCleanupHistory ? 0 : 1)
             .allowsHitTesting(!showingCleanupHistory)
@@ -465,6 +472,9 @@ struct Panel: View {
             }
             rule
             LazyVStack(spacing: 0) {
+                if projectFolder == 0, let report = model.projectSpace {
+                    projectSpaceSummary(report)
+                }
                 if projectFolder == 0, let gradle = project.gradle {
                     projectGradle(gradle, root: folder.url)
                 }
@@ -485,6 +495,49 @@ struct Panel: View {
             Text(L("已分配空间 · 硬链接仅统计一次 · 每层最多显示 30 个最大的文件"))
                 .font(.system(size: 11)).foregroundStyle(muted)
         }
+    }
+
+    private func projectSpaceSummary(_ report: ProjectSpaceReport) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L("项目空间变化")).font(.system(size: 13, weight: .semibold))
+            if let change = report.change, let previousAt = report.previousAt {
+                Text(L("自 %@ · %@", previousAt.formatted(date: .abbreviated, time: .shortened),
+                       change == 0 ? L("无变化") : (change > 0 ? "+" : "−") + sizeText(abs(change))))
+                    .monospacedDigit()
+                ForEach(report.growingFolders.prefix(3)) { item in
+                    HStack {
+                        Text(item.name).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text("+" + sizeText(item.bytes)).monospacedDigit()
+                    }
+                }
+            } else {
+                Text(report.snapshot.partial ? L("盘点不完整，暂不比较增长。") : L("已记录基线，下次完整盘点后显示变化。"))
+            }
+            if !report.findings.isEmpty {
+                DisclosureGroup(L("只读清理建议")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(report.findings) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(item.advice.title).fontWeight(.semibold)
+                                    Spacer()
+                                    Text(sizeText(item.bytes)).monospacedDigit()
+                                }
+                                Text(item.path).font(.system(size: 11, design: .monospaced))
+                                    .textSelection(.enabled)
+                                Text(item.reason).foregroundStyle(muted)
+                            }
+                        }
+                        Text(L("父目录与子项可能重叠，容量不可相加。")).foregroundStyle(muted)
+                    }.padding(.top, 6)
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .padding(10)
+        .background(surface, in: RoundedRectangle(cornerRadius: 8))
+        .padding(.vertical, 7)
     }
 
     private func projectGradle(_ gradle: GradleProjectUsage, root: URL) -> some View {

@@ -150,3 +150,45 @@ try Data(gradleScript.replacingOccurrences(of: "$PROJECT_DIR/.gradle-user-home",
 let escaping = try GradleProjectUsage.inspect(gradleSnapshot, userHome: buildHome, environment: [:])
 precondition(escaping == nil, "Static path must remain inside the project")
 print("PASS: project Gradle declaration, local cache, shared dependencies, override and unknown layout")
+
+let spaceRoot = home.appendingPathComponent("different-name project")
+let imageFolder = spaceRoot.appendingPathComponent("fixture-images/abi")
+let avdFolder = spaceRoot.appendingPathComponent("devices/phone.avd")
+let packagesFolder = spaceRoot.appendingPathComponent("frontend/node_modules")
+let nestedTree = spaceRoot.appendingPathComponent("trials/alternate-checkout")
+let releaseFolder = spaceRoot.appendingPathComponent("release-output")
+for directory in [imageFolder, avdFolder, packagesFolder, nestedTree, releaseFolder] {
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+}
+try payload.write(to: imageFolder.appendingPathComponent("system.img"))
+try Data("image.sysdir.1 = \(imageFolder.path)/\n".utf8).write(to: avdFolder.appendingPathComponent("config.ini"))
+try payload.write(to: packagesFolder.appendingPathComponent("dependency.js"))
+for name in ["package.json", "pnpm-lock.yaml"] {
+    try payload.write(to: packagesFolder.deletingLastPathComponent().appendingPathComponent(name))
+}
+try Data("gitdir: /unused\n".utf8).write(to: nestedTree.appendingPathComponent(".git"))
+try payload.write(to: releaseFolder.appendingPathComponent("sample.apk"))
+try fm.createSymbolicLink(at: spaceRoot.appendingPathComponent("external-content"), withDestinationURL: project)
+let firstSpace = ProjectSpaceReport(usage: try ProjectUsage.scan(spaceRoot), previous: nil,
+                                    now: Date(timeIntervalSince1970: 10))
+precondition(firstSpace.change == nil)
+precondition(firstSpace.findings.contains { $0.path == "fixture-images/abi" && $0.advice == .keep && $0.reason.contains("1") })
+precondition(firstSpace.findings.contains { $0.path == "devices/phone.avd" && $0.advice == .keep })
+precondition(firstSpace.findings.contains { $0.path == "trials/alternate-checkout" && $0.advice == .keep })
+precondition(firstSpace.findings.contains { $0.path == "frontend/node_modules" && $0.advice == .rebuildable })
+precondition(firstSpace.findings.contains { $0.path == "release-output" && $0.advice == .review })
+precondition(!firstSpace.findings.contains { $0.path.hasPrefix("external-content") })
+try payload.write(to: packagesFolder.appendingPathComponent("added.js"))
+let secondSpace = ProjectSpaceReport(usage: try ProjectUsage.scan(spaceRoot), previous: firstSpace.snapshot,
+                                     now: Date(timeIntervalSince1970: 20))
+precondition((secondSpace.change ?? 0) > 0 && secondSpace.growingFolders.first?.name == "frontend")
+let partialSpace = ProjectSpaceReport(usage: try ProjectUsage.scan(spaceRoot, limit: 3),
+                                      previous: secondSpace.snapshot, now: Date(timeIntervalSince1970: 30))
+precondition(partialSpace.snapshot.partial && partialSpace.change == nil)
+let replacement = home.appendingPathComponent("old-project")
+try fm.moveItem(at: spaceRoot, to: replacement)
+try fm.createDirectory(at: spaceRoot, withIntermediateDirectories: true)
+let replacementSpace = ProjectSpaceReport(usage: try ProjectUsage.scan(spaceRoot), previous: secondSpace.snapshot,
+                                          now: Date(timeIntervalSince1970: 40))
+precondition(replacementSpace.change == nil)
+print("PASS: project space policies, isolated growth, partial scans and replaced roots")

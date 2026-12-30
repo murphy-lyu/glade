@@ -5,6 +5,29 @@ import AppKit
 enum EntryPoint {
     @MainActor static func main() async {
         let arguments = CommandLine.arguments
+        if let option = arguments.firstIndex(of: "--project-space") {
+            do {
+                let operands = Array(arguments.dropFirst(option + 1))
+                guard (1...2).contains(operands.count) else {
+                    throw CocoaError(.fileReadInvalidFileName, userInfo: [
+                        NSLocalizedDescriptionKey: "Usage: Glade --project-space PROJECT [PREVIOUS_REPORT.json]"
+                    ])
+                }
+                let root = URL(fileURLWithPath: operands[0], isDirectory: true)
+                let previous = try operands.dropFirst().first.map {
+                    try JSONDecoder().decode(ProjectSpaceBaseline.self,
+                                             from: Data(contentsOf: URL(fileURLWithPath: $0))).snapshot
+                }
+                let report = ProjectSpaceReport(usage: try ProjectUsage.scan(root), previous: previous)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            } catch {
+                FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+            return
+        }
         if let option = arguments.firstIndex(of: "--project-usage") {
             do {
                 guard arguments.indices.contains(option + 1) else {
@@ -72,6 +95,10 @@ enum EntryPoint {
         app.delegate = controller
         withExtendedLifetime(controller) { app.run() }
     }
+}
+
+private struct ProjectSpaceBaseline: Decodable {
+    let snapshot: ProjectSpaceSnapshot
 }
 
 private struct ProjectUsageLevel: Encodable {
@@ -344,11 +371,13 @@ final class ScanModel: ObservableObject {
     @Published private(set) var repositoriesLoading = false
     @Published private(set) var repositoriesLimited = false
     @Published private(set) var project: ProjectInspection?
+    @Published private(set) var projectSpace: ProjectSpaceReport?
     @Published private(set) var projectRoot: URL?
     @Published private(set) var projectRunning = false
     @Published private(set) var projectError: String?
     private var projectTask: Task<Void, Never>?
     private var projectRequest: UUID?
+    private let projectSpaceKey = "projectSpaceBaselinesV1"
 
     init(cleanup: CleanupStorage = .personal, inventory: @escaping @Sendable () throws -> ScanResult = {
         try Scanner.run(gradleHome: configuredHome("GRADLE_USER_HOME"), codexHome: configuredHome("CODEX_HOME"))
@@ -549,9 +578,16 @@ final class ScanModel: ObservableObject {
         projectRequest = request
         projectRoot = root
         project = nil
+        projectSpace = nil
         projectError = nil
         projectRunning = true
-        let worker = Task.detached(priority: .utility) { try ProjectInspection.scan(root) }
+        let stored = UserDefaults.standard.data(forKey: projectSpaceKey)
+        let baselines = stored.flatMap { try? JSONDecoder().decode([String: ProjectSpaceSnapshot].self, from: $0) } ?? [:]
+        let baseline = baselines[root.standardizedFileURL.path]
+        let worker = Task.detached(priority: .utility) {
+            let inspection = try ProjectInspection.scan(root)
+            return (inspection, ProjectSpaceReport(usage: inspection.usage, previous: baseline))
+        }
         projectTask = Task {
             defer {
                 if projectRequest == request {
@@ -560,13 +596,23 @@ final class ScanModel: ObservableObject {
                 }
             }
             do {
-                let result = try await withTaskCancellationHandler {
+                let (result, report) = try await withTaskCancellationHandler {
                     try await worker.value
                 } onCancel: {
                     worker.cancel()
                 }
                 try Task.checkCancellation()
+                guard projectRequest == request else { return }
                 project = result
+                projectSpace = report
+                if !report.snapshot.partial {
+                    var updated = baselines
+                    updated[report.snapshot.root] = report.snapshot
+                    let recent = updated.values.sorted { $0.measuredAt > $1.measuredAt }.prefix(32)
+                    if let encoded = try? JSONEncoder().encode(Dictionary(uniqueKeysWithValues: recent.map { ($0.root, $0) })) {
+                        UserDefaults.standard.set(encoded, forKey: projectSpaceKey)
+                    }
+                }
                 suggestedProjectSizes[root.standardizedFileURL.path] = ProjectSummary(
                     bytes: result.usage.folders[0].bytes, partial: result.usage.isPartial
                 )
