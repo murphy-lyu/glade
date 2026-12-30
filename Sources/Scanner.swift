@@ -51,23 +51,28 @@ enum Scanner {
     }
 
     static func run(home: URL = FileManager.default.homeDirectoryForCurrentUser,
-                    gradleHome: URL? = nil, codexHome: URL? = nil) throws -> ScanResult {
+                    gradleHome: URL? = nil, codexHome: URL? = nil, includeXcode: Bool = true,
+                    includeGradle: Bool = true, includeSessions: Bool = true) throws -> ScanResult {
         let volume = try FileManager.default.attributesOfFileSystem(forPath: home.path)
         let xcode = home.appendingPathComponent("Library/Developer/Xcode/DerivedData")
         let gradle = (gradleHome ?? home.appendingPathComponent(".gradle")).appendingPathComponent("caches")
         let volumeName = (try? home.resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? L("启动磁盘")
-        let codex = codexHome ?? home.appendingPathComponent(".codex")
-        let gemini = home.appendingPathComponent(".gemini/tmp")
+        var tools: [ToolResult] = []
+        if includeXcode { tools.append(try scan(name: "Xcode", roots: [xcode], xcode: true)) }
+        if includeGradle { tools.append(try scan(name: "Gradle", roots: [gradle], xcode: false)) }
         return ScanResult(volumeName: volumeName, capacity: (volume[.systemSize] as? NSNumber)?.int64Value ?? 0,
                           free: (volume[.systemFreeSize] as? NSNumber)?.int64Value ?? 0,
-                          tools: [
-                            try scan(name: "Xcode", roots: [xcode], xcode: true),
-                            try scan(name: "Gradle", roots: [gradle], xcode: false)
-                          ], protectedSessions: [
-                            try sessionUsage(name: "Codex", root: codex.appendingPathComponent("sessions"), layout: .codex),
-                            try sessionUsage(name: L("Codex 归档"), root: codex.appendingPathComponent("archived_sessions"), layout: .codex),
-                            try sessionUsage(name: "Gemini CLI", root: gemini, layout: .gemini)
-                          ])
+                          tools: tools, protectedSessions: includeSessions ? try sessions(home: home, codexHome: codexHome) : [])
+    }
+
+    static func sessions(home: URL, codexHome: URL?) throws -> [ProtectedUsage] {
+        let codex = codexHome ?? home.appendingPathComponent(".codex")
+        let gemini = home.appendingPathComponent(".gemini/tmp")
+        return [
+            try sessionUsage(name: "Codex", root: codex.appendingPathComponent("sessions"), layout: .codex),
+            try sessionUsage(name: L("Codex 归档"), root: codex.appendingPathComponent("archived_sessions"), layout: .codex),
+            try sessionUsage(name: "Gemini CLI", root: gemini, layout: .gemini)
+        ]
     }
 
     static func refreshCapacity(_ previous: ScanResult,

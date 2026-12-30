@@ -127,7 +127,7 @@ enum SpecialtyInspection {
     }
 
     static func discover(home: URL = FileManager.default.homeDirectoryForCurrentUser,
-                         project: URL? = nil) -> Discovery {
+                         project: URL? = nil, archives: Bool = true, xcode: Bool = true) -> Discovery {
         let files = FileManager.default
         let folders = [".local", ".build", ".gradle", "downloads", "download-cache"]
         let ignored: Set<String> = [".git", "node_modules", "vendor", "Pods", "SourcePackages",
@@ -167,10 +167,10 @@ enum SpecialtyInspection {
             for child in children {
                 let name = child.lastPathComponent
                 if SpecialtyKind.cacheNames.contains(name) {
-                    if derived { found[child] = 0 }
+                    if xcode && derived { found[child] = 0 }
                 } else if child.pathExtension.lowercased() == "zip" {
                     var info = stat()
-                    if lstat(child.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, archiveSizes.contains(info.st_size) {
+                    if archives, lstat(child.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, archiveSizes.contains(info.st_size) {
                         found[child] = info.st_size
                     }
                 } else if depth > 0 && !ignored.contains(name) && !packages.contains(child.pathExtension.lowercased()) {
@@ -189,7 +189,7 @@ enum SpecialtyInspection {
         } + [project].compactMap { $0 }
         let worktrees = projects.flatMap { entries($0.appendingPathComponent(".worktrees")) }
 
-        for root in projects + worktrees {
+        for root in projects + worktrees where archives {
             let gradle = root.appendingPathComponent(".gradle")
             for child in entries(gradle) {
                 inspect(child.appendingPathComponent("downloads"), depth: 1)
@@ -199,7 +199,7 @@ enum SpecialtyInspection {
             inspect(root, depth: 0)
             for name in folders { inspect(root.appendingPathComponent(name), depth: 3) }
         }
-        inspect(home.appendingPathComponent("Library/Developer/Xcode/DerivedData"), depth: 1)
+        if xcode { inspect(home.appendingPathComponent("Library/Developer/Xcode/DerivedData"), depth: 1) }
         let ordered = found.sorted { lhs, rhs in lhs.value == rhs.value ? lhs.key.path < rhs.key.path : lhs.value > rhs.value }
         if ordered.count > 24 { partial = true }
         return Discovery(paths: ordered.prefix(24).map(\.key), partial: partial)

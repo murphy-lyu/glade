@@ -56,6 +56,7 @@ struct CleanupPlan: Codable, Identifiable, Equatable {
     let entries: [CleanupEntry]
     let eligibleCount: Int
     var xcodeWorkspace: URL? = nil
+    var eligibleBytes: Int64? = nil
     var isXcode: Bool { xcodeWorkspace != nil }
     var title: String { isXcode ? L("Xcode 编译产物") : L("Gradle 构建缓存") }
     var bytes: Int64 { entries.reduce(0) { $0 + $1.identity.allocated } }
@@ -132,7 +133,8 @@ struct CleanupStorage {
             return $0.identity.allocated > $1.identity.allocated
         }
         return CleanupPlan(id: UUID(), created: Date(), source: source, directory: directoryIdentity,
-                           entries: Array(entries.prefix(128)), eligibleCount: entries.count)
+                           entries: Array(entries.prefix(128)), eligibleCount: entries.count,
+                           eligibleBytes: entries.reduce(0) { $0 + $1.identity.allocated })
     }
 
     func previewXcode(at output: URL) throws -> CleanupPlan {
@@ -153,7 +155,8 @@ struct CleanupStorage {
             return $0.identity.allocated > $1.identity.allocated
         }
         return CleanupPlan(id: UUID(), created: Date(), source: output, directory: identity,
-                           entries: Array(entries.prefix(128)), eligibleCount: entries.count, xcodeWorkspace: preview.workspace)
+                           entries: Array(entries.prefix(128)), eligibleCount: entries.count, xcodeWorkspace: preview.workspace,
+                           eligibleBytes: entries.reduce(0) { $0 + $1.identity.allocated })
     }
 
     func execute(_ plan: CleanupPlan) throws -> CleanupOutcome {

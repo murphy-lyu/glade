@@ -22,15 +22,12 @@ struct Panel: View {
     let startsInProject: Bool
     let showPreferences: (GladePreferences.Page) -> Void
     let chooseProject: (@escaping (URL) -> Void) -> Void
-    @SwiftUI.State private var expansionOverrides: [String: Bool] = [:]
+    @SwiftUI.State private var expanded = Set<ScanCategory>()
     @SwiftUI.State private var scanScrollRequest = false
     @SwiftUI.State private var showingCleanupHistory = false
-    @SwiftUI.State private var showingSpecialty = false
     @SwiftUI.State private var showReviewProgress = false
     @SwiftUI.State private var expandedCleanupPlan: UUID?
     @SwiftUI.State private var selectedReceiptID: UUID?
-    @SwiftUI.State private var showingDevelopmentCleanup = false
-    @SwiftUI.State private var developmentScrollRequest = false
     @SwiftUI.State private var showingRepositories = false
     @SwiftUI.State private var showingSessions = false
     @SwiftUI.State private var showingProject = false
@@ -52,10 +49,7 @@ struct Panel: View {
     private var muted: Color { Color(white: dark ? 0.72 : 0.34) }
     private var accent: Color { Color(white: dark ? 0.89 : 0.23) }
     private var accentInk: Color { Color(white: dark ? 0.14 : 0.98) }
-    private let toolCardSpacing: CGFloat = 8
-    private enum Section: Hashable { case top, development, project }
-    private let toolSizeWidth: CGFloat = 94
-    private let toolCleanupWidth: CGFloat = 164
+    private enum Section: Hashable { case top, project }
     var body: some View {
         ZStack {
             VStack(spacing: 0) {
@@ -63,8 +57,7 @@ struct Panel: View {
                 rule
                 overviewPage
                 rule
-                if showingSpecialty || model.specialtyReadOnly { specialtyFooter.padding(.top, 11) }
-                else if showingProject && showingProjectDetail {
+                if showingProject && showingProjectDetail {
                     Text(L("项目盘点为只读"))
                         .font(.system(size: 12)).foregroundStyle(muted)
                         .frame(maxWidth: .infinity, minHeight: 25, alignment: .leading)
@@ -95,10 +88,8 @@ struct Panel: View {
         .scrollIndicators(.hidden)
         .onAppear { if startsInProject { showingProject = true; showingProjectDetail = true } }
         .task {
-            if model.result == nil && model.error == nil { model.scan() }
-            if model.specialtyReadOnly { model.inspectSpecialty() }
+            if model.specialtyReadOnly && model.report == nil { model.scan() }
         }
-        .onChange(of: model.cleanupPlan?.id) { plan in if plan != nil { selectedAndroidID = nil } }
         .alert(L("卸载此 Android 系统镜像？"), isPresented: Binding(
             get: { androidRemovalItem != nil }, set: { if !$0 { androidRemovalItem = nil } }
         ), presenting: androidRemovalItem) { item in
@@ -115,32 +106,13 @@ struct Panel: View {
                 VStack(spacing: 0) {
                     if model.running {
                         diskScanCard.padding(.vertical, 12)
-                    } else if let result = model.result {
-                        specialtyDisk(result)
-                        specialtyMetrics
-                        if !showingSpecialty {
-                            inventory(result) {
-                                setDevelopmentCleanupExpanded(true)
-                                developmentScrollRequest.toggle()
-                            }
-                            if let plan = model.cleanupPlan { cleanupDetails(plan) }
+                    } else {
+                        if let result = model.result { specialtyDisk(result) }
+                        if let report = model.report { metrics(report) }
+                        scanList
+                        if let error = model.error {
+                            Text(error).font(.system(size: 12)).foregroundStyle(muted).padding(.vertical, 8)
                         }
-                        specialtySection
-                    } else if showingSpecialty {
-                        specialtySection
-                    }
-                    if let message = model.cleanupMessage, !model.gradleCacheWaiting || showingSpecialty {
-                        Text(message).font(.system(size: 12)).foregroundStyle(muted)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
-                    }
-                    if let error = model.error {
-                        Text(error).font(.system(size: 12)).foregroundStyle(muted)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
-                    }
-                    if !showingSpecialty {
-                        developmentCleanupSection.id(Section.development)
-                        rule
                         projectSection.id(Section.project)
                         protected
                     }
@@ -149,7 +121,6 @@ struct Panel: View {
                 .id(Section.top)
             }
             .onChange(of: scanScrollRequest) { _ in scroll.scrollTo(Section.top, anchor: .top) }
-            .onChange(of: developmentScrollRequest) { _ in scroll.scrollTo(Section.development, anchor: .top) }
             .onChange(of: projectScrollRequest) { _ in scroll.scrollTo(Section.project, anchor: .top) }
             .onChange(of: projectFolder) { _ in scroll.scrollTo(Section.project, anchor: .top) }
         }
@@ -159,9 +130,12 @@ struct Panel: View {
         let used = max(0, result.capacity - result.free)
         let fraction = result.capacity > 0 ? min(1, Double(used) / Double(result.capacity)) : 0
         return VStack(alignment: .leading, spacing: 7) {
-            Text(result.volumeName).font(.system(size: 17, weight: .semibold))
-            Text(L("总容量 %@ · 可用 %@", sizeText(result.capacity), sizeText(result.free)))
-                .font(.system(size: 13)).foregroundStyle(muted)
+            HStack {
+                Text(result.volumeName).font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Text(L("总容量 %@ · 可用 %@", sizeText(result.capacity), sizeText(result.free)))
+                    .font(.system(size: 12)).foregroundStyle(muted)
+            }
             GeometryReader { bounds in
                 Capsule().fill(inset)
                     .overlay(alignment: .leading) { Capsule().fill(accent.opacity(0.72)).frame(width: bounds.size.width * fraction) }
@@ -172,47 +146,17 @@ struct Panel: View {
         .padding(.vertical, 12)
     }
 
-    private struct SpecialtyGroup: Identifiable {
-        let rows: [SpecialtyCandidate]
-        var id: String { rows[0].id }
-    }
-
-    private var specialtyGroups: [[SpecialtyCandidate]] {
-        let groups = Dictionary(grouping: model.specialtyCandidates) { candidate in
-            candidate.kind == .xcodeCache ? candidate.url.deletingLastPathComponent().path : candidate.id
-        }
-        return groups.values.sorted {
-            let order: [SpecialtyKind] = [.ndk27, .ndk25, .xcodeCache, .android35]
-            let first = order.firstIndex(of: $0[0].kind) ?? 0
-            let second = order.firstIndex(of: $1[0].kind) ?? 0
-            return first == second ? $0[0].id < $1[0].id : first < second
-        }
-    }
-
-    private var specialtyEligible: Int64 {
-        specialtyGroups.filter { $0.allSatisfy { $0.artifact != nil } }.flatMap { $0 }.reduce(0) { $0 + $1.bytes }
-    }
-
-    private var specialtySelectedBytes: Int64 { model.specialtyBatch.reduce(0) { $0 + $1.bytes } }
-
-    private var specialtyMetrics: some View {
-        let released = model.specialtyReceipts.first?.releasedBytes
-        let visiblePlan = showingSpecialty || model.specialtyReadOnly ? nil : model.cleanupPlan
-        let batchBytes = visiblePlan?.bytes ?? specialtySelectedBytes
-        let batchCount = visiblePlan?.entries.count ?? model.specialtyBatch.count
+    private func metrics(_ report: HomeScan) -> some View {
+        let batch = model.batch
         return HStack(spacing: 0) {
-            specialtyMetric(L("专项可处理总量"), model.specialtyChecked ? sizeText(specialtyEligible) : "—",
-                            model.specialtyLoading ? L("正在扫描…")
-                            : model.specialtyChecked ? L("已通过安全核对") : L("展开后自动扫描"))
+            specialtyMetric(L("可清理总量"), sizeText(report.eligibleBytes), L("已通过安全核对"))
             Rectangle().fill(line).frame(width: 1, height: 43)
-            specialtyMetric(L("本批大小"), sizeText(batchBytes), visiblePlan?.title ?? L("本批已选 %@ 项", batchCount.formatted()))
+            specialtyMetric(L("本批大小"), sizeText(batch.bytes), L("本批已选 %@ 项", batch.count.formatted()))
             Rectangle().fill(line).frame(width: 1, height: 43)
-            specialtyMetric(L("实际释放空间"), released.map(sizeText) ?? "—",
-                            released == nil ? L("尚无已核实的释放记录") : L("本批仍在废纸篓"))
+            specialtyMetric(L("实际释放空间"), model.releasedBytes.map(sizeText) ?? "—", L("清空废纸篓后释放"))
         }
-        .padding(.vertical, 9)
+        .padding(.vertical, 7)
         .background(surface, in: RoundedRectangle(cornerRadius: 8))
-        .padding(.bottom, 8)
     }
 
     private func specialtyMetric(_ label: String, _ value: String, _ detail: String) -> some View {
@@ -226,62 +170,126 @@ struct Panel: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var specialtySection: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                showingSpecialty.toggle()
-                if showingSpecialty {
-                    scanScrollRequest.toggle()
-                    if !model.specialtyChecked { model.inspectSpecialty() }
+    private var scanList: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(model.report == nil ? L("扫描范围") : L("扫描结果")).fontWeight(.semibold)
+                Spacer()
+                if model.report != nil && !model.specialtyReadOnly {
+                    Button {
+                        selectedAndroidID = nil
+                        expanded.removeAll()
+                        model.editScope()
+                    } label: { Label(L("修改扫描范围"), systemImage: "slider.horizontal.3") }
+                    .buttonStyle(.plain).disabled(model.cleanupRunning)
+                } else if !model.specialtyReadOnly {
+                    Text(L("已选 %@ 类", model.scope.count.formatted()))
                 }
+            }.font(.system(size: 12)).foregroundStyle(muted).padding(.horizontal, 10).frame(height: 32)
+            ForEach(ScanCategory.allCases) { category in
+                if model.report == nil || model.scope.contains(category) {
+                    rule
+                    categoryRow(category)
+                    if let report = model.report, expanded.contains(category) {
+                        categoryDetails(category, report)
+                    }
+                }
+            }
+            if model.report?.partial == true {
+                Text(L("部分目录未能完整扫描，仅显示已核对的结果。")).font(.caption).foregroundStyle(muted)
+            }
+            rule
+        }
+    }
+
+    private func categoryRow(_ category: ScanCategory) -> some View {
+        let report = model.report
+        let ids = report?.ids(for: category) ?? []
+        let checked = report == nil ? model.scope.contains(category) : !ids.isEmpty && ids.isSubset(of: model.selection)
+        let bytes = report?.eligible(category) ?? 0
+        let inspected = model.developmentItems?.filter { $0.kind == category.developmentKind }.compactMap(\.bytes).reduce(0, +) ?? 0
+        return HStack(spacing: 10) {
+            Button {
+                if report == nil { model.toggleScope(category) }
+                else if !expanded.insert(category).inserted { expanded.remove(category) }
             } label: {
+                HStack(spacing: 10) {
+                    if report != nil {
+                        Image(systemName: expanded.contains(category) ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold)).frame(width: 10)
+                    }
+                    categoryIcon(category)
+                    Text(category.title).font(.system(size: 14, weight: .medium))
+                    Spacer()
+                    if let report {
+                        if !ids.isEmpty { Text(sizeText(bytes)).monospacedDigit() }
+                        else if report.notices[category] != nil { Text(category == .gradle && report.gradleBusy ? L("缓存占用中") : L("查看原因")) }
+                        else if inspected > 0 { Text(L("保留 · %@", sizeText(inspected))) }
+                        else if !report.files(for: category).isEmpty { Text(L("保留")) }
+                        else { Text(L("无可清理项")) }
+                    } else if category == .archives {
+                        Text(L("清理前手动勾选"))
+                    } else if category == .runtimes || category == .images {
+                        Text(L("保留设备数据"))
+                    }
+                }.frame(maxWidth: .infinity, minHeight: report == nil ? 41 : 35).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if report == nil || !ids.isEmpty {
+                checkBox(label: category.title, checked: checked, disabled: model.cleanupRunning || model.specialtyReadOnly) {
+                    if report == nil { model.toggleScope(category) }
+                    else { selectedAndroidID = nil; model.toggleSelection(ids) }
+                }
+            } else if category == .gradle && report?.gradleBusy == true {
+                Button { selectedAndroidID = nil; model.retryGradleCleanup() } label: { Image(systemName: "arrow.clockwise").frame(width: 22, height: 25) }
+                    .buttonStyle(.plain).help(L("重新核对")).disabled(model.cleanupRunning)
+            } else { Color.clear.frame(width: 22, height: 1) }
+        }.font(.system(size: 12)).padding(.horizontal, 10)
+    }
+
+    @ViewBuilder private func categoryIcon(_ category: ScanCategory) -> some View {
+        switch category {
+        case .builds: toolIcon("Xcode")
+        case .gradle: toolIcon("Gradle")
+        case .archives: Image(systemName: "doc.zipper").frame(width: 23)
+        case .caches: Image(systemName: "square.stack.3d.up").frame(width: 23)
+        case .runtimes: Image(systemName: "iphone").frame(width: 23)
+        case .images: Image(systemName: "externaldrive").frame(width: 23)
+        }
+    }
+
+    private func categoryDetails(_ category: ScanCategory, _ report: HomeScan) -> some View {
+        let plans = report.plans(for: category)
+        let rows = report.files(for: category)
+        let items = (model.developmentItems ?? []).filter { $0.kind == category.developmentKind }
+        return VStack(alignment: .leading, spacing: 6) {
+            if let notice = report.notices[category] { Text(notice) }
+            if plans.isEmpty && rows.isEmpty && items.isEmpty && report.notices[category] == nil { Text(L("未发现条目")) }
+            ForEach(plans) { plan in
                 HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(L("GB 级专项清理")).font(.system(size: 14, weight: .semibold))
-                        if !showingSpecialty {
-                            Text(L("下载压缩包和 Xcode 编译缓存")).font(.system(size: 11)).foregroundStyle(muted)
+                    Text(displayPath(plan.source)).lineLimit(1).truncationMode(.middle).help(plan.source.path)
+                    Spacer()
+                    if plan.eligibleCount > plan.entries.count {
+                        Text(L("共 %@ 项，分批处理", plan.eligibleCount.formatted()))
+                    }
+                    if plans.count > 1 {
+                        checkBox(label: plan.source.path, checked: model.selection.contains(plan.source.path), disabled: model.cleanupRunning) {
+                            selectedAndroidID = nil
+                            model.toggleSelection([plan.source.path])
                         }
                     }
-                    Spacer()
-                    if !specialtyGroups.isEmpty {
-                        let listed = specialtyGroups.flatMap { $0 }.reduce(Int64(0)) { $0 + $1.bytes }
-                        Text(L("%@ 项 · %@", specialtyGroups.count.formatted(), sizeText(listed)))
-                            .font(.system(size: 11)).foregroundStyle(muted)
-                    }
-                    Image(systemName: showingSpecialty ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(muted)
                 }
-                .padding(10)
-                .contentShape(Rectangle())
+                cleanupDetails(plan)
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("specialty-disclosure")
-            .background { if !showingSpecialty { cardSurface } }
-            if showingSpecialty {
-                if model.specialtyLoading {
-                    Text(L("正在核对专项清理…")).font(.system(size: 12)).foregroundStyle(muted).padding(10)
-                }
-                ForEach(specialtyGroups.map { SpecialtyGroup(rows: $0) }) { group in
-                    specialtyRow(group.rows)
-                }
-                if !model.specialtyLoading && model.specialtyChecked {
-                    if specialtyGroups.isEmpty {
-                        Text(L("在常用开发目录中未发现清理候选。"))
-                            .font(.system(size: 12)).foregroundStyle(muted).padding(10)
-                    }
-                    if model.specialtyPartial {
-                        Text(L("部分开发目录未能完整扫描。"))
-                            .font(.system(size: 11)).foregroundStyle(muted).padding(10)
-                    }
-                }
-            }
-        }.padding(.vertical, 6)
+            ForEach(rows) { row in specialtyRow([row]) }
+            ForEach(items.filter { item in !plans.contains { $0.source.path == item.path } }) { developmentCleanupRow($0) }
+        }.font(.system(size: 12)).foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12).padding(.bottom, 8)
     }
 
     private func specialtyRow(_ group: [SpecialtyCandidate]) -> some View {
         let first = group[0]
         let eligible = group.allSatisfy { $0.artifact != nil }
-        let selected = group.allSatisfy { model.specialtySelection.contains($0.id) }
+        let selected = group.allSatisfy { model.selection.contains($0.id) }
         let detail = group.first(where: { $0.artifact == nil })?.reason ?? first.reason
         let home = FileManager.default.homeDirectoryForCurrentUser
         let project = GitRepositoryInventory.searchLocations.lazy.compactMap { location -> String? in
@@ -295,6 +303,7 @@ struct Panel: View {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.system(size: 13, weight: .semibold))
+                    Text(displayPath(first.url)).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
                     Text(detail).font(.system(size: 11)).foregroundStyle(muted)
                 }
                 Spacer()
@@ -302,47 +311,15 @@ struct Panel: View {
                     .font(.system(size: 12)).foregroundStyle(muted).monospacedDigit()
                 if eligible {
                     Toggle(L("选择 %@ 清理", first.kind.title), isOn: Binding(
-                        get: { selected }, set: { _ in model.toggleSpecialty(group) }
+                        get: { selected }, set: { _ in selectedAndroidID = nil; model.toggleSelection(Set(group.map(\.id))) }
                     ))
                     .labelsHidden()
                     .toggleStyle(.checkbox)
-                    .disabled(model.specialtyLoading || model.cleanupRunning)
+                    .disabled(model.cleanupRunning)
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 9)
             .help(group.map { $0.url.path }.joined(separator: "\n"))
-        }
-    }
-
-    private var specialtyFooter: some View {
-        let hasSelection = !model.specialtyBatch.isEmpty
-        let canAct = !model.specialtyReadOnly && !model.specialtyLoading && !model.running && !model.cleanupRunning
-        let hasEligible = specialtyEligible > 0
-        let enabled = canAct && (hasSelection || !hasEligible)
-        let title = model.cleanupMoving ? L("清理中…")
-            : model.specialtyLoading ? L("扫描中…")
-            : hasSelection || hasEligible || model.specialtyReadOnly ? L("移到废纸篓") : L("重新扫描")
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(model.specialtyReadOnly ? L("只读验收 · 0 项可选") : L("本批 %@ 项 · %@",
-                     model.specialtyBatch.count.formatted(), sizeText(specialtySelectedBytes)))
-                    .font(.system(size: 14, weight: .semibold))
-                Text(model.specialtyReadOnly ? L("真实文件保留原位")
-                     : hasSelection ? L("可从清理记录原位恢复")
-                     : hasEligible ? L("勾选要清理的项目") : L("只读扫描"))
-                    .font(.system(size: 11)).foregroundStyle(muted)
-            }
-            Spacer()
-            Button(role: hasSelection ? .destructive : nil) {
-                if hasSelection { model.performSpecialtyCleanup() }
-                else { model.inspectSpecialty() }
-            } label: {
-                Label(title, systemImage: hasEligible || model.specialtyReadOnly ? "trash" : "arrow.clockwise")
-                    .font(.system(size: 16, weight: .semibold)).foregroundStyle(accentInk)
-                    .frame(width: 205, height: 38).background(accent, in: RoundedRectangle(cornerRadius: 8))
-            }
-            .buttonStyle(.plain).disabled(!enabled).opacity(enabled ? 1 : 0.4)
-            .accessibilityIdentifier("specialty-primary-action")
         }
     }
 
@@ -357,7 +334,7 @@ struct Panel: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(L("正在盘点磁盘占用"))
                         .font(.system(size: 16, weight: .semibold))
-                    Text(L("读取磁盘容量、Xcode 和 Gradle 的占用"))
+                    Text(ScanCategory.allCases.filter { model.scope.contains($0) }.map(\.title).joined(separator: " · "))
                         .font(.system(size: 12))
                         .foregroundStyle(muted)
                 }
@@ -373,63 +350,10 @@ struct Panel: View {
         .background { cardSurface }
     }
 
-    private func setDevelopmentCleanupExpanded(_ expanded: Bool) {
-        showingDevelopmentCleanup = expanded
-        if expanded && model.developmentItems == nil { model.scanDevelopmentCleanup() }
-    }
-
-    private var developmentCleanupSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                setDevelopmentCleanupExpanded(!showingDevelopmentCleanup)
-            } label: {
-                sectionLabel(L("开发产物与模拟器"), icon: "shippingbox", expanded: showingDevelopmentCleanup)
-            }.buttonStyle(.plain)
-                .accessibilityValue(showingDevelopmentCleanup ? L("已展开") : L("已收起"))
-
-            if showingDevelopmentCleanup {
-                VStack(alignment: .leading, spacing: 12) {
-                    if model.developmentLoading {
-                        Text(L("正在读取编译产物、运行时及系统镜像…")).foregroundStyle(muted)
-                    } else if let error = model.developmentError {
-                        Text(error).foregroundStyle(muted)
-                    } else if let items = model.developmentItems {
-                        Text(L("模拟器设备数据始终保留")).foregroundStyle(muted)
-                        ForEach(DevelopmentCleanupKind.allCases, id: \.self) { kind in
-                            let group = items.filter { $0.kind == kind }
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(kind.title).font(.system(size: 13, weight: .semibold))
-                                if kind == .xcodeBuild && group.allSatisfy({ !$0.canPreview && !$0.path.isEmpty }) {
-                                    Text(L("未发现符合清理条件的 Xcode 编译文件。")).foregroundStyle(muted)
-                                } else if group.isEmpty {
-                                    Text(L("未发现条目")).foregroundStyle(muted)
-                                }
-                                ForEach(group) { developmentCleanupRow($0) }
-                            }
-                        }
-                    }
-                    if !model.developmentLoading {
-                        compactAction(L("刷新开发产物"), icon: "arrow.clockwise", enabled: !model.cleanupWriting) {
-                            model.scanDevelopmentCleanup()
-                        }
-                    }
-                }
-                .font(.system(size: 12))
-                .padding(.horizontal, 8).padding(.bottom, 10)
-            }
-        }
-    }
-
     private func developmentCleanupRow(_ item: DevelopmentCleanupItem) -> some View {
         HStack(alignment: .top, spacing: 14) {
             developmentCleanupDisclosure(item)
-            if item.xcodePreview != nil {
-                checkBox(label: L("选择 %@ 编译产物", String(describing: item.title)),
-                         checked: model.cleanupPlan?.isXcode == true && model.cleanupPlan?.source.path == item.path,
-                         disabled: model.running || model.cleanupRunning || model.developmentLoading) {
-                    model.toggleXcodeCleanup(item)
-                }
-            } else if canSelectAndroid(item) {
+            if canSelectAndroid(item) {
                 checkBox(label: L("选择 Android 系统镜像"), checked: selectedAndroidID == item.id,
                          disabled: model.running || model.cleanupRunning || model.developmentLoading) {
                     if selectedAndroidID == item.id { selectedAndroidID = nil }
@@ -805,7 +729,7 @@ struct Panel: View {
             protectionBadge(L("Git 仓库"), icon: "point.3.connected.trianglepath.dotted")
             protectionBadge(L("AI 会话"), icon: "sparkle")
             Menu {
-                Button(L("清理记录"), action: openCleanupHistory).disabled(model.cleanupRunning)
+                Button(L("清理记录"), action: openCleanupHistory).disabled(model.cleanupRunning || model.running)
                 Divider()
                 Button(L("设置…")) { showPreferences(.general) }.keyboardShortcut(",")
                 Button(L("关于 Glade")) { showPreferences(.about) }
@@ -841,82 +765,6 @@ struct Panel: View {
     private var cardSurface: some View {
         RoundedRectangle(cornerRadius: 8).fill(surface)
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(line) }
-    }
-
-    private func inventory(_ result: ScanResult, reviewXcode: @escaping () -> Void) -> some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(L("项目")); Spacer()
-                Text(L("扫描结果")).frame(width: toolSizeWidth)
-                Text(L("清理选项")).frame(width: toolCleanupWidth)
-            }.font(.system(size: 11)).foregroundStyle(muted).padding(.horizontal, 8)
-                .frame(height: 25)
-                .background(surface, in: RoundedRectangle(cornerRadius: 6))
-            ForEach(result.tools, id: \.name) { tool in
-                toolRow(tool, reviewXcode: reviewXcode)
-            }
-        }
-    }
-
-    private func toolRow(_ tool: ToolResult, reviewXcode: @escaping () -> Void) -> some View {
-        let candidate = tool.candidates.first(where: model.isCleanupSource)
-        let expanded = expansionOverrides[tool.name] ?? (candidate.map { model.selected.contains($0.url) } ?? false)
-        return VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Button {
-                    expansionOverrides[tool.name] = !expanded
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10, weight: .semibold)).frame(width: 11)
-                        toolIcon(tool.name)
-                        Text(tool.name).font(.system(size: 15, weight: .semibold))
-                        Spacer(minLength: 4)
-                        Text(tool.available == 0 ? L("未找到目录") : sizeText(tool.bytes))
-                            .font(.system(size: 12)).frame(width: toolSizeWidth)
-                    }.frame(height: 31).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                    .accessibilityLabel(L("%@ 路径详情", String(describing: tool.name)))
-                    .accessibilityValue(expanded ? L("已展开") : L("已收起"))
-                Group {
-                    if tool.name == "Xcode" {
-                        compactAction(L("查看编译产物"), icon: "arrow.right", height: 24, action: reviewXcode)
-                            .padding(.vertical, 6)
-                            .accessibilityHint(L("开发产物与模拟器"))
-                    } else if let candidate {
-                        HStack(spacing: 8) {
-                            Text(L("缓存占用 %@", sizeText(candidate.bytes))).font(.system(size: 12, weight: .medium))
-                            checkBox(label: L("选择 %@ 候选", String(describing: tool.name)),
-                                     checked: model.selected.contains(candidate.id),
-                                     disabled: model.running || model.cleanupRunning) {
-                                model.toggleCleanupSelection(candidate)
-                            }
-                        }
-                    } else {
-                        Text(tool.issues == 0 ? L("没有可清理的缓存") : L("暂无法核实可清理的缓存"))
-                            .font(.system(size: 12)).foregroundStyle(muted)
-                    }
-                }
-                .frame(width: toolCleanupWidth)
-            }.padding(.horizontal, 8)
-            rule
-            if expanded {
-                if tool.candidates.isEmpty {
-                    if let root = tool.roots.first {
-                        Text(root.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                            .foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                    }
-                } else {
-                    ForEach(tool.candidates) { candidate in
-                        candidateRow(candidate).padding(.top, toolCardSpacing)
-                    }
-                }
-                if tool.issues > 0 {
-                    Text(L("%@ 处未计入或无法核实", String(describing: tool.issues))).font(.system(size: 11))
-                        .foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
-                }
-            }
-        }
     }
 
     private static let xcodeIcon: NSImage? = {
@@ -967,33 +815,6 @@ struct Panel: View {
             .accessibilityLabel(label).accessibilityValue(checked ? L("已选") : L("未选"))
     }
 
-    private func candidateRow(_ item: Candidate) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "square.stack.3d.up")
-                .font(.system(size: 18)).foregroundStyle(muted).frame(width: 22)
-                .padding(.top, 3).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 10) {
-                    Text(item.url.lastPathComponent).font(.system(size: 13, weight: .semibold))
-                    Spacer(minLength: 8)
-                    Text(L("%@ 个文件", String(describing: item.files.formatted()))).font(.system(size: 11)).foregroundStyle(muted)
-                        .monospacedDigit().fixedSize()
-                    Button {
-                        NSWorkspace.shared.activateFileViewerSelecting([item.url])
-                    } label: {
-                        Image(systemName: "folder").font(.system(size: 11)).frame(width: 20, height: 23)
-                    }.buttonStyle(.plain).help(L("在访达中显示")).accessibilityLabel(L("在访达中显示"))
-                }
-                Text(displayPath(item.url)).font(.system(size: 10)).foregroundStyle(muted)
-                    .textSelection(.enabled).help(item.url.path)
-                Text(model.isCleanupSource(item) ? item.impact : L("仅供查看")).font(.system(size: 11)).foregroundStyle(muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }.frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .background { cardSurface }
-    }
-
     private var protected: some View {
         VStack(spacing: 0) {
             rule.padding(.top, 10)
@@ -1009,9 +830,10 @@ struct Panel: View {
                 .accessibilityValue(showingRepositories ? L("已展开") : L("已收起"))
             if showingRepositories { repositories }
             rule
-            if let sessions = model.result?.protectedSessions {
+            if model.result != nil {
                 Button {
                     showingSessions.toggle()
+                    if showingSessions { model.loadSessions() }
                 } label: {
                     protectedRow(L("AI 会话"), detail: L("保留对话历史、生成内容与上下文"),
                                  symbol: "sparkle", color: accent, expanded: showingSessions)
@@ -1019,7 +841,8 @@ struct Panel: View {
                 }.buttonStyle(.plain)
                     .accessibilityValue(showingSessions ? L("已展开") : L("已收起"))
                 if showingSessions {
-                    ForEach(sessions, id: \.name) { session in
+                    if model.sessions == nil { ProgressView().controlSize(.small) }
+                    ForEach(model.sessions ?? [], id: \.name) { session in
                         sessionRow(session)
                     }
                 }
@@ -1159,7 +982,7 @@ struct Panel: View {
         .font(.system(size: 12))
         .padding(12)
         .background { cardSurface }
-        .padding(.top, toolCardSpacing)
+        .padding(.top, 8)
         .id(plan.id)
     }
 
@@ -1217,7 +1040,7 @@ struct Panel: View {
                     }
                     ForEach(model.specialtyReceipts) { receipt in
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(L("GB 级专项清理")).fontWeight(.semibold)
+                            Text(Set(receipt.batch.artifacts.map { $0.kind.title }).sorted().joined(separator: " · ")).fontWeight(.semibold)
                             Text(receipt.batch.date, format: .dateTime.month().day().hour().minute())
                             if receipt.restored > 0 {
                                 Text(L("已恢复 %@ 项", receipt.restored.formatted()))
@@ -1228,7 +1051,7 @@ struct Panel: View {
                                     model.restoreSpecialty(receipt)
                                 }
                             } else if receipt.restored < receipt.batch.artifacts.count {
-                                Text(L("当前没有可恢复的专项文件")).foregroundStyle(muted)
+                                Text(L("当前没有可恢复的文件")).foregroundStyle(muted)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1341,38 +1164,41 @@ struct Panel: View {
         if model.cleanupHistoryRunning { return .history }
         if model.cleanupRunning { return .review }
         if selectedAndroid != nil { return .android }
-        if model.cleanupPlan != nil { return .trash }
-        if model.gradleCacheWaiting && !model.selected.isEmpty { return .retryGradle }
-        if model.result != nil || model.error != nil || model.cleanupMessage != nil { return .rescan }
-        return .scan
+        if model.batch.count > 0 { return .trash }
+        if model.report?.gradleBusy == true { return .retryGradle }
+        return model.report != nil || model.cleanupMessage != nil ? .rescan : .scan
     }
 
     private var footerAction: some View {
         let action = currentFooterAction
         let reviewing = action == .review
-        let label = (reviewing ? FooterAction.trash : action).label
+        var label = action.label
+        if action == .trash { label.title = L("清理 %@", sizeText(model.batch.bytes)) }
         let available: Bool
         switch action {
         case .review, .move, .history: available = false
         case .android: available = !model.developmentLoading
-        case .scan, .rescan, .cancelScan, .trash, .retryGradle: available = true
+        case .scan, .rescan: available = !model.scope.isEmpty
+        case .cancelScan, .trash, .retryGradle: available = true
         }
 
         return Button(role: action == .trash || action == .android ? .destructive : nil) {
             if let event = NSApp.currentEvent {
                 if event.type == .keyDown && event.isARepeat { return }
                 // Do not let a second click on the scan button cancel or trash.
-                if action == .cancelScan || action == .trash,
+                if action == .cancelScan || action == .trash || action == .scan || action == .rescan,
                    event.type == .leftMouseUp, event.clickCount > 1 { return }
             }
             switch action {
             case .scan, .rescan:
+                selectedAndroidID = nil
+                expanded.removeAll()
                 scanScrollRequest.toggle()
                 model.scan()
             case .cancelScan:
                 model.cancel()
             case .retryGradle:
-                model.retryGradleCleanup()
+                selectedAndroidID = nil; model.retryGradleCleanup()
             case .trash:
                 model.performCleanup()
             case .android:
@@ -1401,6 +1227,16 @@ struct Panel: View {
             }
     }
 
+    private var footerHint: String {
+        if let error = model.error { return error }
+        if model.specialtyReadOnly { return L("真实文件保留原位") }
+        if model.scope.isEmpty { return L("请至少选择一类") }
+        guard let report = model.report else { return L("已选 %@ 类", model.scope.count.formatted()) }
+        if report.gradleBusy { return L("缓存占用中") }
+        if !report.notices.isEmpty { return L("部分项目未通过核对，请展开查看") }
+        return report.eligibleBytes > 0 ? L("未选择要清理的文件") : L("无可清理项")
+    }
+
     private var footerSummary: some View {
         HStack(spacing: 12) {
             Image(systemName: "cylinder").font(.system(size: 24)).foregroundStyle(muted)
@@ -1409,16 +1245,19 @@ struct Panel: View {
                 if let image = selectedAndroid {
                     Text(image.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
                     Text(L("Android 系统镜像")).font(.system(size: 11)).foregroundStyle(muted)
-                } else if let plan = model.cleanupPlan {
-                    Text(L("本批 %@ 项 · %@", plan.entries.count.formatted(), sizeText(plan.bytes)))
+                } else if model.cleanupMoving {
+                    Text(L("清理中…"))
+                } else if model.batch.count > 0 {
+                    Text(L("本批 %@ 项 · %@", model.batch.count.formatted(), sizeText(model.batch.bytes)))
                         .font(.system(size: 16, weight: .semibold)).monospacedDigit()
-                    Text(plan.eligibleCount > plan.entries.count
-                         ? L("%@ · 共 %@ 项符合条件，可分批清理", plan.title, plan.eligibleCount.formatted())
-                         : L("%@ · 可从清理记录恢复", plan.title))
-                        .font(.system(size: 11)).foregroundStyle(muted)
+                    Text(L("移到废纸篓，可从清理记录恢复")).font(.system(size: 11)).foregroundStyle(muted)
                 } else if let message = model.cleanupMessage {
                     Text(message).font(.system(size: 13, weight: .medium))
                         .lineLimit(2).help(message)
+                    if let released = model.releasedBytes {
+                        Text(L("实际释放空间") + " " + sizeText(released) + " · " + L("清空废纸篓后释放"))
+                            .font(.system(size: 11)).foregroundStyle(muted)
+                    }
                 } else if model.running {
                     Text(L("正在扫描…")).font(.system(size: 13, weight: .medium)).foregroundStyle(muted)
                 } else if currentFooterAction == .review && showReviewProgress {
@@ -1427,7 +1266,7 @@ struct Panel: View {
                         Text(L("核对中…")).font(.system(size: 13, weight: .medium))
                     }.foregroundStyle(muted)
                 } else if !model.running && !model.cleanupRunning {
-                    Text(model.error ?? L("未选择要清理的文件"))
+                    Text(footerHint)
                         .font(.system(size: 13, weight: .medium)).foregroundStyle(muted)
                 }
             }

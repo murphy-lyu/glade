@@ -42,13 +42,23 @@ struct XcodeBuildPreview: Codable, Sendable {
 }
 
 enum DevelopmentCleanupInventory {
-    static func scan(home: URL = FileManager.default.homeDirectoryForCurrentUser) async throws -> [DevelopmentCleanupItem] {
-        async let build = collect(.xcodeBuild) { try XcodeBuildArtifacts.scan(home: home) }
-        async let runtime = collect(.appleRuntime) { try AppleSimulatorRuntimes.scan() }
-        async let android = collect(.androidImage) { try AndroidSystemImages.scan(home: home) }
-        let images = try await AndroidSystemImages.revalidatePreviews(AndroidImageCatalog.annotate(android), home: home)
-        let runtimes = try await AppleRuntimeCatalog.annotate(runtime)
-        return try await build + runtimes + images
+    static func scan(home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                     kinds: Set<DevelopmentCleanupKind> = Set(DevelopmentCleanupKind.allCases)) async throws -> [DevelopmentCleanupItem] {
+        var items: [DevelopmentCleanupItem] = []
+        if kinds.contains(.xcodeBuild) {
+            items += try collect(.xcodeBuild) { try XcodeBuildArtifacts.scan(home: home) }
+        }
+        if kinds.contains(.appleRuntime) {
+            try Task.checkCancellation()
+            let runtime = try collect(.appleRuntime) { try AppleSimulatorRuntimes.scan() }
+            items += try await AppleRuntimeCatalog.annotate(runtime)
+        }
+        if kinds.contains(.androidImage) {
+            try Task.checkCancellation()
+            let android = try collect(.androidImage) { try AndroidSystemImages.scan(home: home) }
+            items += try await AndroidSystemImages.revalidatePreviews(AndroidImageCatalog.annotate(android), home: home)
+        }
+        return items
     }
 
     private static func collect(_ kind: DevelopmentCleanupKind,

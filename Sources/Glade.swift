@@ -357,9 +357,13 @@ final class ScanModel: ObservableObject {
     @Published var result: ScanResult?
     @Published var running = false
     @Published var error: String?
-    @Published private(set) var selected = Set<URL>()
-    @Published private(set) var cleanupPlan: CleanupPlan?
-    @Published private(set) var gradleCacheWaiting = false
+    @Published private(set) var scope: Set<ScanCategory>
+    @Published private(set) var report: HomeScan?
+    @Published private(set) var selection = Set<String>()
+    @Published private(set) var releasedBytes: Int64?
+    @Published private(set) var sessions: [ProtectedUsage]?
+    private let defaults: UserDefaults
+    var batch: HomeBatch { (report ?? HomeScan()).batch(selection) }
     @Published private(set) var cleanupReceipts: [CleanupReceipt] = []
     private enum CleanupActivity { case preview, move, restore, history }
     @Published private var cleanupActivity: CleanupActivity?
@@ -369,17 +373,10 @@ final class ScanModel: ObservableObject {
     var cleanupHistoryRunning: Bool { cleanupActivity == .history || cleanupActivity == .restore }
     var cleanupMoving: Bool { cleanupActivity == .move }
     var cleanupWriting: Bool { cleanupMoving || cleanupActivity == .restore }
-    @Published private(set) var specialtyCandidates: [SpecialtyCandidate] = []
     @Published private(set) var specialtyReceipts: [SpecialtyReceipt] = []
-    @Published private(set) var specialtySelection = Set<String>()
-    @Published private(set) var specialtyLoading = false
     let specialtyReviewPaths: [URL]
     var specialtyReadOnly: Bool { !specialtyReviewPaths.isEmpty }
-    @Published private(set) var specialtyChecked = false
-    @Published private(set) var specialtyPartial = false
-
     private let cleanup: CleanupStorage
-    private let inventory: @Sendable () throws -> ScanResult
     private var task: Task<Void, Never>?
     @Published private(set) var repositories: [GitRepository] = []
     @Published private(set) var repositoriesLoading = false
@@ -393,12 +390,24 @@ final class ScanModel: ObservableObject {
     private var projectRequest: UUID?
     private let projectSpaceKey = "projectSpaceBaselinesV1"
 
-    init(cleanup: CleanupStorage = .personal, specialtyReviewPaths: [URL] = [], inventory: @escaping @Sendable () throws -> ScanResult = {
-        try Scanner.run(gradleHome: configuredHome("GRADLE_USER_HOME"), codexHome: configuredHome("CODEX_HOME"))
-    }) {
+    init(cleanup: CleanupStorage = .personal, specialtyReviewPaths: [URL] = [], defaults: UserDefaults = .standard) {
         self.cleanup = cleanup
-        self.inventory = inventory
         self.specialtyReviewPaths = specialtyReviewPaths
+        self.defaults = defaults
+        scope = specialtyReviewPaths.isEmpty
+            ? defaults.stringArray(forKey: ScanCategory.key).map { Set($0.compactMap(ScanCategory.init(rawValue:))) } ?? ScanCategory.defaults
+            : [.archives, .caches]
+        result = try? Scanner.run(includeXcode: false, includeGradle: false, includeSessions: false)
+    }
+
+    func loadSessions() {
+        guard sessions == nil else { return }
+        Task {
+            let worker = Task.detached(priority: .utility) {
+                try Scanner.sessions(home: FileManager.default.homeDirectoryForCurrentUser, codexHome: configuredHome("CODEX_HOME"))
+            }
+            sessions = (try? await worker.value) ?? []
+        }
     }
 
     struct ProjectSummary {
@@ -446,37 +455,12 @@ final class ScanModel: ObservableObject {
     }
 
     @Published private(set) var developmentItems: [DevelopmentCleanupItem]?
-    @Published private(set) var developmentLoading = false
+    var developmentLoading: Bool { androidRecoveryTask != nil }
     @Published private(set) var androidRecoveryItem: String?
     @Published private(set) var androidRecovery: AndroidImageCatalog.RecoveryArchive?
     @Published private(set) var androidRecoveryError: String?
     @Published private(set) var androidReceipts: [AndroidImageRemoval.Receipt] = []
     private var androidRecoveryTask: Task<Void, Never>?
-    @Published private(set) var developmentError: String?
-
-    func scanDevelopmentCleanup() {
-        guard !developmentLoading else { return }
-        developmentLoading = true
-        developmentError = nil
-        let worker = Task.detached(priority: .utility) {
-            try await DevelopmentCleanupInventory.scan()
-        }
-        Task {
-            defer { developmentLoading = false }
-            do {
-                let items = try await worker.value
-                if !cleanupWriting, let id = androidRecoveryItem,
-                   !items.contains(where: { $0.id == id && $0.canPreview && $0.androidRecoverySource != nil }) {
-                    discardAndroidRecovery()
-                }
-                developmentItems = items
-            } catch {
-                developmentItems = nil
-                developmentError = error.localizedDescription
-            }
-        }
-    }
-
     func prepareAndroidRecovery(_ item: DevelopmentCleanupItem) {
         guard !specialtyReadOnly, androidRecoveryTask == nil, !developmentLoading, !cleanupRunning, !running, item.canPreview,
               let package = item.androidPackage, let source = item.androidRecoverySource else { return }
@@ -534,8 +518,7 @@ final class ScanModel: ObservableObject {
     func removeAndroidImage(_ item: DevelopmentCleanupItem) {
         guard !specialtyReadOnly, !cleanupRunning, !running, !developmentLoading,
               androidRecoveryItem == item.id, let recovery = androidRecovery else { return }
-        cleanupPlan = nil
-        runCleanup(activity: .move, refreshInventory: true) { _ in
+        runCleanup(activity: .move) { _ in
             let result = Result {
                 try AndroidImageRemoval.remove(item, recovery: recovery, home: FileManager.default.homeDirectoryForCurrentUser)
             }
@@ -548,21 +531,12 @@ final class ScanModel: ObservableObject {
                 self.cleanupMessage = L("已卸载 Android 系统镜像，可从清理记录恢复。")
             case .failure(let error): self.cleanupMessage = error.localizedDescription
             }
-            self.scanDevelopmentCleanup()
         }
-    }
-
-    func clearCleanupSelection() {
-        guard !cleanupRunning, !running else { return }
-        selected.removeAll()
-        cleanupPlan = nil
-        gradleCacheWaiting = false
     }
 
     func restoreAndroidImage(_ receipt: AndroidImageRemoval.Receipt) {
         guard !specialtyReadOnly, !cleanupRunning, !running else { return }
-        cleanupPlan = nil
-        runCleanup(activity: .restore, refreshInventory: true) { _ in
+        runCleanup(activity: .restore) { _ in
             let result = Result { try AndroidImageRemoval.restore(receipt) }
             return (result, AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()))
         } finished: { result, receipts in
@@ -571,7 +545,6 @@ final class ScanModel: ObservableObject {
             case .success: self.cleanupMessage = L("已原位恢复 Android 系统镜像。")
             case .failure(let error): self.cleanupMessage = error.localizedDescription
             }
-            self.scanDevelopmentCleanup()
         }
     }
 
@@ -642,173 +615,65 @@ final class ScanModel: ObservableObject {
 
     func cancelProject() { projectTask?.cancel() }
 
-    private var hasExecutableSelection: Bool { cleanupPlan?.isXcode == true || !selected.isEmpty }
-
-    func isCleanupSource(_ candidate: Candidate) -> Bool {
-        candidate.url.standardizedFileURL.path == cleanup.source.standardizedFileURL.path
+    func editScope() {
+        guard !running, !cleanupRunning else { return }
+        discardAndroidRecovery()
+        selection.removeAll()
+        report = nil
+        developmentItems = nil
+        cleanupMessage = nil
+        error = nil
     }
 
-    func toggleCleanupSelection(_ candidate: Candidate) {
-        guard !running, !cleanupRunning, isCleanupSource(candidate) else { return }
-        if cleanupPlan?.isXcode == true { cleanupPlan = nil }
-        if selected.contains(candidate.id) { selected.removeAll() }
-        else { selected = [candidate.id] }
-        prepareCleanup()
+    func toggleScope(_ category: ScanCategory) {
+        guard report == nil, !running, !cleanupRunning, !specialtyReadOnly else { return }
+        if !scope.insert(category).inserted { scope.remove(category) }
+        defaults.set(scope.map(\.rawValue).sorted(), forKey: ScanCategory.key)
+        cleanupMessage = nil
+        error = nil
     }
 
-    func toggleXcodeCleanup(_ item: DevelopmentCleanupItem) {
-        guard !running, !cleanupRunning, !developmentLoading, item.xcodePreview != nil else { return }
-        if cleanupPlan?.isXcode == true && cleanupPlan?.source.path == item.path {
-            cleanupPlan = nil
-            return
-        }
-        selected.removeAll()
-        cleanupPlan = nil
-        gradleCacheWaiting = false
-        let output = URL(fileURLWithPath: item.path, isDirectory: true)
-        runCleanup { try $0.previewXcode(at: output) } finished: { plan in
-            if plan.entries.isEmpty {
-                self.cleanupMessage = L("本次没有符合条件的 Xcode 编译文件。")
-            } else {
-                self.cleanupPlan = plan
-            }
-        }
+    func toggleSelection(_ ids: Set<String>) {
+        guard !running, !cleanupRunning, !specialtyReadOnly, let report, !ids.isEmpty else { return }
+        let allowed = Set(scope.flatMap { report.ids(for: $0) })
+        guard ids.isSubset(of: allowed) else { return }
+        if ids.isSubset(of: selection) { selection.subtract(ids) }
+        else { selection.formUnion(ids) }
     }
+
+    func clearCleanupSelection() { selection.removeAll() }
 
     func retryGradleCleanup() {
-        guard gradleCacheWaiting, !selected.isEmpty else { return }
-        prepareCleanup()
-    }
-
-    private func prepareCleanup() {
-        guard !running, !cleanupRunning else { return }
-        cleanupPlan = nil
-        cleanupMessage = nil
-        gradleCacheWaiting = false
-        guard hasExecutableSelection else { return }
-        runCleanup { storage in
+        guard report?.gradleBusy == true, !running, !cleanupRunning, !specialtyReadOnly else { return }
+        runCleanup(activity: .preview) { storage in
             Result { try storage.preview() }
-        } finished: { result in
-            switch result {
-            case let .success(plan) where !plan.entries.isEmpty:
-                self.cleanupPlan = plan
-            case .success:
-                self.selected.removeAll()
-                self.cleanupMessage = L("本次没有符合条件的构建缓存文件。")
-            case let .failure(error):
-                self.gradleCacheWaiting = error is GradleCacheBusy
-                if !self.gradleCacheWaiting { self.selected.removeAll() }
-                self.cleanupMessage = error.localizedDescription
+        } finished: { outcome in
+            guard var scan = self.report else { return }
+            scan.gradleBusy = false
+            scan.notices[.gradle] = nil
+            switch outcome {
+            case .success(let plan):
+                if !plan.entries.isEmpty {
+                    scan.plans.append(plan)
+                    self.selection.insert(plan.source.path)
+                }
+            case .failure(let error):
+                scan.gradleBusy = error is GradleCacheBusy
+                scan.notices[.gradle] = error.localizedDescription
             }
+            self.report = scan
         }
     }
 
     func performCleanup() {
-        guard !specialtyReadOnly, !running, !cleanupRunning, let plan = cleanupPlan, hasExecutableSelection else { return }
-        cleanupPlan = nil
-        runCleanup(activity: .move, refreshInventory: true) { storage in
-            let outcome = try storage.execute(plan)
-            let remainingGradleFiles: Int?
-            if !plan.isXcode && outcome.note == nil && outcome.unexpected == 0 {
-                remainingGradleFiles = try? storage.preview().eligibleCount
-            } else {
-                remainingGradleFiles = nil
-            }
-            return (outcome, remainingGradleFiles)
-        } finished: { outcome, remainingGradleFiles in
-            if let note = outcome.note {
-                self.cleanupMessage = L("废纸篓移动失败。%@ 请在「清理记录」核对并恢复暂存文件。", String(describing: note))
-            } else if outcome.unexpected > 0 {
-                self.cleanupMessage = L("检测到文件身份异常，请核对清理记录。")
-            } else {
-                let message = outcome.skipped == 0
-                    ? L("已移到废纸篓 %@ 项。", String(describing: outcome.done))
-                    : L("已移到废纸篓 %@ 项，跳过 %@ 项。", String(describing: outcome.done), String(describing: outcome.skipped))
-                if let remainingGradleFiles {
-                    self.cleanupMessage = remainingGradleFiles == 0
-                        ? L("%@ 当前没有符合条件的 Gradle 文件。", message)
-                        : L("%@ 还有 %@ 项可分批清理。", message, remainingGradleFiles.formatted())
-                } else {
-                    self.cleanupMessage = message
-                }
-            }
-            if plan.isXcode { self.scanDevelopmentCleanup() }
-        }
-    }
-
-
-    func inspectSpecialty() {
-        guard !specialtyLoading, !cleanupWriting else { return }
-        specialtySelection.removeAll()
-        specialtyCandidates.removeAll()
-        cleanupMessage = nil
-        specialtyLoading = true
-        let project = projectRoot
-        let reviewPaths = specialtyReviewPaths
-        let store = cleanup.specialtyStore
-        Task {
-            let worker = Task.detached(priority: .utility) {
-                let discovery = reviewPaths.isEmpty ? SpecialtyInspection.discover(project: project)
-                    : SpecialtyInspection.Discovery(paths: SpecialtyInspection.expand(reviewPaths), partial: false)
-                return (discovery, reviewPaths.isEmpty ? try? store.specialtyReceipts() : nil)
-            }
-            let (discovery, receipts) = await worker.value
-            if let receipts { specialtyReceipts = receipts }
-            var rows: [SpecialtyCandidate] = []
-            await withTaskGroup(of: SpecialtyCandidate?.self) { group in
-                var paths = discovery.paths.makeIterator()
-                func enqueue() {
-                    guard let url = paths.next() else { return }
-                    group.addTask(priority: .utility) {
-                        await SpecialtyInspection.candidate(at: url, readOnly: !reviewPaths.isEmpty)
-                    }
-                }
-                for _ in 0..<2 { enqueue() }
-                for await row in group {
-                    if let row {
-                        rows.append(row)
-                        specialtyCandidates = rows
-                    }
-                    enqueue()
-                }
-            }
-            specialtyCandidates = rows
-            specialtySelection.removeAll()
-            specialtyPartial = discovery.partial
-            specialtyChecked = true
-            specialtyLoading = false
-        }
-    }
-
-    var specialtyBatch: [SpecialtyArtifact] {
-        specialtyCandidates.compactMap { specialtySelection.contains($0.id) ? $0.artifact : nil }
-    }
-
-    func toggleSpecialty(_ rows: [SpecialtyCandidate]) {
-        guard !specialtyReadOnly, !specialtyLoading, !cleanupRunning,
-              !rows.isEmpty, rows.allSatisfy({ $0.artifact != nil }) else { return }
-        let ids = Set(rows.map(\.id))
-        if ids.isSubset(of: specialtySelection) { specialtySelection.subtract(ids) }
-        else { specialtySelection.formUnion(ids) }
-    }
-
-    func performSpecialtyCleanup() {
-        let batch = specialtyBatch
-        guard !specialtyReadOnly, !running, !cleanupRunning, !specialtyLoading, !batch.isEmpty else { return }
-        specialtySelection.removeAll()
+        let current = batch
+        guard !specialtyReadOnly, !running, !cleanupRunning, current.count > 0 else { return }
         runCleanup(activity: .move) { storage in
-            let store = storage.specialtyStore
-            let outcome = Result { try store.moveSpecialty(batch) }
-            return (outcome, try? store.specialtyReceipts())
-        } finished: { outcome, receipts in
-            if let receipts { self.specialtyReceipts = receipts }
-            switch outcome {
-            case .success:
-                self.cleanupMessage = L("已移到废纸篓 %@ 项。", batch.count.formatted())
-            case let .failure(error): self.cleanupMessage = error.localizedDescription
-            }
-            self.specialtyCandidates.removeAll { row in batch.contains { $0.id == row.id } }
-            if let current = self.result { self.result = Scanner.refreshCapacity(current) }
+            current.move(using: storage)
+        } finished: { moved, problem in
+            let message = L("已移到废纸篓 %@ 项。", moved.formatted())
+            self.cleanupMessage = problem.map { message + " " + $0 + " " + L("请核对清理记录。") } ?? message
+            self.releasedBytes = moved > 0 ? 0 : nil
         }
     }
 
@@ -847,9 +712,8 @@ final class ScanModel: ObservableObject {
 
     func restoreCleanup(_ receipt: CleanupReceipt) {
         guard !specialtyReadOnly, !running, !cleanupRunning else { return }
-        cleanupPlan = nil
         cleanupHistoryMessage = nil
-        runCleanup(activity: .restore, refreshInventory: true) { storage in
+        runCleanup(activity: .restore) { storage in
             let outcome = try storage.restore(receipt)
             return (outcome, Result { try storage.history() })
         } finished: { outcome, receipts in
@@ -858,7 +722,6 @@ final class ScanModel: ObservableObject {
                 ? L("已恢复 %@ 项。", String(describing: outcome.done))
                 : L("已恢复 %@ 项，保留 %@ 项供核对。", String(describing: outcome.done), String(describing: pending))
             self.updateCleanupReceipts(receipts)
-            if receipt.plan.isXcode { self.scanDevelopmentCleanup() }
         }
     }
 
@@ -875,7 +738,7 @@ final class ScanModel: ObservableObject {
     }
 
     private func runCleanup<T: Sendable>(
-        activity: CleanupActivity = .preview, refreshInventory: Bool = false,
+        activity: CleanupActivity,
         _ operation: @escaping @Sendable (CleanupStorage) throws -> T,
         finished: @escaping (T) -> Void
     ) {
@@ -883,46 +746,50 @@ final class ScanModel: ObservableObject {
         if activity == .history { cleanupHistoryMessage = nil }
         else { cleanupMessage = nil }
         let service = cleanup
-        let worker = Task.detached(priority: .utility) { try operation(service) }
+        let previous = result
+        let worker = Task.detached(priority: .utility) {
+            let outcome = Result { try operation(service) }
+            let refreshed = (activity == .move || activity == .restore) ? previous.map { Scanner.refreshCapacity($0) } : nil
+            return (outcome, refreshed)
+        }
         Task {
-            do { finished(try await worker.value) }
+            let (outcome, refreshed) = await worker.value
+            do { finished(try outcome.get()) }
             catch {
                 if activity == .history { cleanupHistoryMessage = error.localizedDescription }
                 else {
-                    if activity == .preview { selected.removeAll() }
                     cleanupMessage = error.localizedDescription
                 }
             }
+            if activity == .move || activity == .restore {
+                if let refreshed { result = refreshed }
+                selection.removeAll()
+                report = nil
+                developmentItems = nil
+                discardAndroidRecovery()
+                if activity == .restore { releasedBytes = nil }
+            }
             cleanupActivity = nil
-            if refreshInventory { scan(preservingCleanupMessages: true) }
         }
     }
 
-    func scan(preservingCleanupMessages: Bool = false) {
-        guard !running, !cleanupRunning else { return }
-        cleanupPlan = nil
-        gradleCacheWaiting = false
-        if preservingCleanupMessages {
-            result = nil
-        } else {
-            cleanupMessage = nil
-        }
+    func scan() {
+        guard !running, !cleanupRunning, !scope.isEmpty else { return }
+        editScope()
         running = true
-        error = nil
-        selected.removeAll()
-        let worker = Task.detached(priority: .utility, operation: inventory)
+        let categories = scope, storage = cleanup, root = projectRoot, review = specialtyReviewPaths
+        let worker = Task.detached(priority: .utility) {
+            try await HomeScan.inspect(categories, storage: storage, project: root, review: review)
+        }
         task = Task {
             defer { running = false }
             do {
                 let scanned = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 try Task.checkCancellation()
-                result = scanned
-                if !preservingCleanupMessages && specialtyChecked { inspectSpecialty() }
-                if !preservingCleanupMessages, !specialtyReadOnly,
-                   let candidate = scanned.tools.lazy.flatMap(\.candidates).first(where: isCleanupSource) {
-                    running = false
-                    toggleCleanupSelection(candidate)
-                }
+                report = scanned
+                developmentItems = scanned.development
+                selection = scanned.recommended
+                if let current = result { result = Scanner.refreshCapacity(current) }
             } catch is CancellationError {
                 error = L("扫描已取消")
             } catch {
