@@ -31,3 +31,8 @@ func L(_ source: String, _ arguments: CVarArg...) -> String {
         ? GladeLanguage.englishBundle?.localizedString(forKey: source, value: source, table: nil) ?? source : source
     return arguments.isEmpty ? text : String(format: text, locale: Locale.current, arguments: arguments)
 }
+
+func projectCheckDate(_ date: Date) -> String {
+    let locale = Locale(identifier: GladeLanguage.effective == .chinese ? "zh_CN" : "en_US")
+    return date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: locale))
+}

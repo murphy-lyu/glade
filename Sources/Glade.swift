@@ -130,6 +130,24 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
     let preferences: GladePreferences
     private let popover = NSPopover()
     private var item: NSStatusItem?
+    private var feedback: TaskFeedback?
+    private var badgeExpiry: Task<Void,Never>?
+
+    private func updateBadge(_ value: TaskFeedback?) {
+        badgeExpiry?.cancel()
+        feedback = value
+        guard let button = item?.button else { return }
+        let original = preferences.menuBarImage
+        button.image = value.map { MenuBarIcon.badged(original, warning: $0.warning) } ?? original
+        button.toolTip = value.map { $0.title + " · " + $0.body } ?? "Glade"
+        button.setAccessibilityLabel(button.toolTip)
+        if value != nil && (popover.isShown || fallback?.isVisible == true) {
+            badgeExpiry = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                self?.updateBadge(nil)
+            }
+        }
+    }
     private var fallback: NSWindow?
     private var directoryPicker: NSOpenPanel?
     private var localPopoverMonitor: Any?
@@ -162,7 +180,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         }
         preferences.menuBarIconChanged = { [weak self] in
             guard let self else { return }
-            self.item?.button?.image = self.preferences.menuBarImage
+            self.updateBadge(self.feedback)
         }
         popover.behavior = .applicationDefined
         popover.delegate = self
@@ -173,7 +191,19 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
             return !model.running && !model.projectRunning && !model.developmentLoading && !model.cleanupRunning
         }
         scheduledChecks.showSettings = { [weak self] in self?.openPreferences(.scheduled) }
-        if !model.specialtyReadOnly { scheduledChecks.start() }
+        if !model.specialtyReadOnly {
+            scheduledChecks.showResults = { [weak self] in
+                guard let self else { return }
+                if self.popover.isShown { self.popover.contentViewController?.view.window?.makeKeyAndOrderFront(nil) }
+                else { self.showPanel() }
+                self.updateBadge(nil)
+            }
+            model.taskFeedback = { [weak self] value in
+                self?.updateBadge(value)
+                if let value { self?.scheduledChecks.notifyCompletion(value) }
+            }
+            scheduledChecks.start()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { self.showPanel() }
     }
 
@@ -216,6 +246,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
     }
 
     private func showPanel() {
+        defer { if popover.isShown || fallback?.isVisible == true { updateBadge(nil) } }
         if let debugDisplay {
             if debugPopover && showStatusPopover(on: debugDisplay) { return }
             guard let screen = NSScreen.screens.first(where: { $0.localizedName == debugDisplay }) else {
@@ -300,7 +331,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
     }
 
     private func makeHost() -> NSHostingController<Panel> {
-        NSHostingController(rootView: Panel(model: model, preferences: preferences, startsInProject: debugProject != nil,
+        NSHostingController(rootView: Panel(model: model, preferences: preferences, checks: scheduledChecks, startsInProject: debugProject != nil,
                                             showPreferences: { [weak self] page in self?.openPreferences(page) }) { [weak self] completion in
             self?.chooseProject(completion)
         })
@@ -361,6 +392,11 @@ private func configuredHome(_ key: String) -> URL? {
 
 @MainActor
 final class ScanModel: ObservableObject {
+    var taskFeedback: ((TaskFeedback?) -> Void)?
+    private let scanDigests = ScanDigests()
+    private var lastMoved = [String: CleanupIdentity]()
+    private var moveFeedback: TaskFeedback?
+    var incompleteMove: Bool { moveFeedback?.warning == true && cleanupMessage != nil }
     @Published var result: ScanResult?
     @Published var running = false
     @Published private(set) var scanProgress = HomeScan.Progress()
@@ -368,7 +404,16 @@ final class ScanModel: ObservableObject {
     @Published private(set) var scope: Set<ScanCategory>
     @Published private(set) var report: HomeScan?
     @Published private(set) var selection = Set<String>()
-    @Published private(set) var releasedBytes: Int64?
+    @Published private(set) var lastMovedBytes: Int64?
+    @Published private(set) var freeSpaceChange: Int64?
+    @Published private(set) var stopping = false
+    private var stopRequest: DispatchWorkItem?
+    var canStop: Bool { cleanupMoving && stopRequest != nil && !stopping }
+    func stopAfterBatch() {
+        guard canStop else { return }
+        stopping = true
+        stopRequest?.cancel()
+    }
     @Published private(set) var sessions: [ProtectedUsage]?
     private let defaults: UserDefaults
     var batch: HomeBatch { (report ?? HomeScan()).batch(selection) }
@@ -376,6 +421,7 @@ final class ScanModel: ObservableObject {
     private enum CleanupActivity { case preview, move, restore, history }
     @Published private var cleanupActivity: CleanupActivity?
     @Published private(set) var cleanupMessage: String?
+    @Published private(set) var issueReports = [CleanupReport]()
     @Published private(set) var cleanupHistoryMessage: String?
     @Published private(set) var offersRescan = false
     var cleanupRunning: Bool { cleanupActivity != nil }
@@ -407,6 +453,14 @@ final class ScanModel: ObservableObject {
         scope = specialtyReviewPaths.isEmpty
             ? defaults.stringArray(forKey: ScanCategory.key).map { Set($0.compactMap(ScanCategory.init(rawValue:))) } ?? ScanCategory.defaults
             : [.archives, .caches]
+        // Preserve an explicit subset. Migrate the old Select All only once.
+        if specialtyReviewPaths.isEmpty && !defaults.bool(forKey: "projectProductsScopeV1") {
+            if scope == Set(ScanCategory.allCases).subtracting([.projects, .duplicates, .largeFiles]) {
+                scope.insert(.projects)
+                defaults.set(scope.map(\.rawValue).sorted(), forKey: ScanCategory.key)
+            }
+            defaults.set(true, forKey: "projectProductsScopeV1")
+        }
         result = try? Scanner.run(includeXcode: false, includeGradle: false, includeSessions: false)
     }
 
@@ -434,20 +488,10 @@ final class ScanModel: ObservableObject {
         discoveringProjects = true
         let current = projectRoot
         Task {
-            var discovered: [String: GitRepository] = [:]
-            await withTaskGroup(of: GitRepositoryInventory.self) { group in
-                for location in GitRepositoryInventory.searchLocations {
-                    group.addTask(priority: .utility) {
-                        GitRepositoryInventory.scan(projectRoot: current, locations: [location])
-                    }
-                }
-                for await result in group {
-                    for item in result.repositories {
-                        discovered[item.root.standardizedFileURL.path] = item
-                    }
-                    suggestedProjects = GitRepositoryInventory(repositories: Array(discovered.values)).sorted().repositories
-                }
-            }
+            let inventory = await Task.detached(priority: .utility) {
+                WorkspaceDiscovery.scan(home: FileManager.default.homeDirectoryForCurrentUser, project: current)
+            }.value
+            suggestedProjects = inventory.repositories
             discoveringProjects = false
             for item in (suggestedProjects ?? []).prefix(8) {
                 let path = item.root.standardizedFileURL.path
@@ -563,9 +607,13 @@ final class ScanModel: ObservableObject {
               request.android?.id == selectedAndroidID,
               Set(request.runtimes.map(\.id)) == runtimeSelection else { return }
         let recovery = androidRecovery
-        releasedBytes = nil
+        let stop = DispatchWorkItem {}
+        if request.trash.count > 0 { stopRequest = stop }
+        lastMoved.removeAll()
+        lastMovedBytes = nil
         runCleanup(activity: .move, refreshScope: .disk) { storage in
             var messages = [String]()
+            var movedBytes: Int64?
             var receipts: [AndroidImageRemoval.Receipt]?
             do {
                 let checked = request.runtimes.isEmpty ? [] : try await AppleRuntimeCatalog.annotate(request.runtimes)
@@ -574,11 +622,12 @@ final class ScanModel: ObservableObject {
                 }
                 // Stop at the first failure. Never proceed to irreversible removal after a partial move.
                 if request.trash.count > 0 {
-                    let (moved, problem) = request.trash.move(using: storage)
-                    messages.append(L("已移到废纸篓 %@ 项。", moved.formatted()))
-                    if let problem { throw CleanupError(problem + " " + L("请核对清理记录。")) }
-                    guard moved == request.trash.count else { throw CleanupError(L("请核对清理记录。")) }
+                    let result = request.trash.execute(using: storage, stop: { stop.isCancelled })
+                    movedBytes = result.movedBytes
+                    messages.append(result.summary)
+                    guard result.issues.isEmpty, result.moved == request.trash.count else { throw CleanupError(L("请核对清理记录。")) }
                 }
+                guard !stop.isCancelled else { throw CleanupError(L("已停止，未处理")) }
                 if let image = request.android {
                     guard let recovery else { throw CleanupError(L("请重新扫描。")) }
                     defer { receipts = AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()) }
@@ -586,12 +635,19 @@ final class ScanModel: ObservableObject {
                     messages.append(L("已卸载 Android 系统镜像，可从清理记录恢复。"))
                 }
                 if !checked.isEmpty {
+                    guard !stop.isCancelled else { throw CleanupError(L("已停止，未处理")) }
                     let count = try AppleSimulatorRuntimes.remove(checked)
                     messages.append(L("已移除 %@ 个运行时。", count.formatted()))
                 }
-            } catch { messages.append(error.localizedDescription) }
-            return (messages.joined(separator: " "), receipts)
-        } finished: { message, receipts in
+            } catch {
+                messages.append(error.localizedDescription)
+                return (messages.joined(separator: " "), receipts, false, movedBytes)
+            }
+            return (messages.joined(separator: " "), receipts, true, movedBytes)
+        } finished: { message, receipts, success, moved in
+            self.lastMovedBytes = moved
+            if moved != nil && success { self.lastMoved = request.trash.identities() }
+            self.moveFeedback = .cleanup(success ? message : nil, partial: message)
             if let receipts { self.androidReceipts = receipts }
             self.cleanupMessage = message
         }
@@ -746,15 +802,22 @@ final class ScanModel: ObservableObject {
         }
     }
 
-    func performCleanup() {
+    func performCleanup(confirmed: HomeSelection? = nil) {
+        if let confirmed {
+            guard confirmed.matches(homeSelection) else { return }
+        } else if homeSelection.needsConfirmation { return }
         let current = batch
         guard runtimeSelection.isEmpty, selectedAndroidID == nil, !specialtyReadOnly, !running, !cleanupRunning, current.count > 0 else { return }
+        let stop = DispatchWorkItem {}
+        stopRequest = stop
         runCleanup(activity: .move, refreshScope: .disk) { storage in
-            current.move(using: storage)
-        } finished: { moved, problem in
-            let message = L("已移到废纸篓 %@ 项。", moved.formatted())
-            self.cleanupMessage = problem.map { message + " " + $0 + " " + L("请核对清理记录。") } ?? message
-            self.releasedBytes = moved > 0 ? 0 : nil
+            current.execute(using: storage, stop: { stop.isCancelled })
+        } finished: { result in
+            let complete = result.issues.isEmpty && result.moved == current.count
+            self.cleanupMessage = result.summary
+            self.moveFeedback = .cleanup(complete ? result.summary : nil, partial: result.summary)
+            self.lastMovedBytes = result.movedBytes
+            self.lastMoved = current.identities(excluding: result.issues)
         }
     }
 
@@ -780,13 +843,27 @@ final class ScanModel: ObservableObject {
         guard !cleanupRunning else { return }
         runCleanup(activity: .history) { storage in
             (Result { try storage.history() }, AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()),
-             Result { try storage.specialtyStore.specialtyReceipts() })
-        } finished: { legacy, android, specialty in
+             Result { try storage.specialtyStore.specialtyHistory() }, Result { try storage.specialtyStore.issueHistory() })
+        } finished: { legacy, android, specialty, reports in
             self.updateCleanupReceipts(legacy)
             self.androidReceipts = android
             switch specialty {
-            case let .success(receipts): self.specialtyReceipts = receipts
+            case let .success(history):
+                self.specialtyReceipts = history.receipts
+                if history.unreadable > 0 {
+                    let warning = L("有 %@ 条清理记录无法读取，其余批次仍可核对。", history.unreadable.formatted())
+                    self.cleanupHistoryMessage = [self.cleanupHistoryMessage, warning].compactMap { $0 }.joined(separator: " ")
+                }
             case let .failure(error): self.cleanupHistoryMessage = error.localizedDescription
+            }
+            switch reports {
+            case .success(let items):
+                self.issueReports = items.reports
+                if items.unreadable > 0 {
+                    let warning = L("有 %@ 条清理记录无法读取，其余批次仍可核对。", items.unreadable.formatted())
+                    self.cleanupHistoryMessage = [self.cleanupHistoryMessage, warning].compactMap { $0 }.joined(separator: " ")
+                }
+            case .failure(let error): self.cleanupHistoryMessage = error.localizedDescription
             }
         }
     }
@@ -823,12 +900,19 @@ final class ScanModel: ObservableObject {
         _ operation: @escaping @Sendable (CleanupStorage) async throws -> T,
         finished: @escaping (T) -> Void
     ) {
+        if activity == .move || activity == .restore { moveFeedback = nil }
+        if activity == .move { taskFeedback?(nil) }
         cleanupActivity = activity
         if activity == .history { cleanupHistoryMessage = nil }
         else { cleanupMessage = nil }
         let service = cleanup
         let previous = result
         let worker = Task.detached(priority: .utility) {
+            func freeBytes() -> Int64? {
+                let path = FileManager.default.homeDirectoryForCurrentUser.path
+                return (try? FileManager.default.attributesOfFileSystem(forPath: path)[.systemFreeSize] as? NSNumber)?.int64Value
+            }
+            let before = activity == .move ? freeBytes() : nil
             let outcome: Result<T, Error>
             do { outcome = .success(try await operation(service)) }
             catch { outcome = .failure(error) }
@@ -838,10 +922,15 @@ final class ScanModel: ObservableObject {
             } else {
                 refreshed = nil
             }
-            return (outcome, refreshed)
+            return (outcome, refreshed, before.flatMap { start in freeBytes().map { $0 - start } })
         }
         Task {
-            let (outcome, refreshed) = await worker.value
+            let (outcome, refreshed, change) = await worker.value
+            if activity == .move || activity == .restore {
+                freeSpaceChange = change
+                stopRequest = nil
+                stopping = false
+            }
             do { finished(try outcome.get()) }
             catch {
                 if activity == .history { cleanupHistoryMessage = error.localizedDescription }
@@ -855,15 +944,24 @@ final class ScanModel: ObservableObject {
                 report = nil
                 developmentItems = nil
                 discardAndroidRecovery()
-                if activity == .restore { releasedBytes = nil }
+                if activity == .restore { lastMovedBytes = nil; lastMoved.removeAll() }
                 offerRescanBriefly()
             }
             cleanupActivity = nil
+            if activity == .move { taskFeedback?(moveFeedback ?? .cleanup(nil)) }
         }
     }
 
     func applyScan(_ scanned: HomeScan) {
-        report = scanned
+        var snapshot = scanned
+        if !lastMoved.isEmpty {
+            let inventory = HomeBatch(plans: scanned.plans, files: scanned.artifacts.compactMap(\.selectable))
+            snapshot.replacedCount = inventory.identities().filter { path, item in
+                guard let old = lastMoved[path] else { return false }
+                return !old.sameObject(as: item)
+            }.count
+        }
+        report = snapshot
         developmentItems = scanned.development
         selection = scanned.recommended
     }
@@ -874,12 +972,14 @@ final class ScanModel: ObservableObject {
         editScope()
         scanProgress = HomeScan.Progress()
         running = true
-        let categories = scope, storage = cleanup, root = projectRoot, review = specialtyReviewPaths
+        taskFeedback?(nil)
+        let largeMB = defaults.integer(forKey: DocumentAudit.thresholdKey)
+        let categories = scope, storage = cleanup, root = projectRoot, review = specialtyReviewPaths, digests = scanDigests
         let publish: @MainActor @Sendable (HomeScan.Progress) -> Void = { [weak self] state in
             self?.scanProgress = state
         }
         let worker = Task.detached(priority: .utility) {
-            try await HomeScan.inspect(categories, storage: storage, project: root, review: review) { state in
+            try await HomeScan.inspect(categories, storage: storage, project: root, review: review, largeMB: largeMB, digests: digests) { state in
                 await publish(state)
             }
         }
@@ -890,10 +990,12 @@ final class ScanModel: ObservableObject {
                 try Task.checkCancellation()
                 applyScan(scanned)
                 if let current = result { result = Scanner.refreshCapacity(current) }
+                taskFeedback?(.scan(scanned))
             } catch is CancellationError {
                 error = L("扫描已取消")
             } catch {
                 self.error = error.localizedDescription
+                if !Task.isCancelled { taskFeedback?(.scan(nil)) }
             }
         }
     }

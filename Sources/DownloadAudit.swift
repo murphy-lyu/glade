@@ -94,7 +94,7 @@ enum DownloadAudit {
         }
     }
 
-    private static func identical(_ a: URL, _ b: URL, root: URL) -> Bool {
+    static func identical(_ a: URL, _ b: URL, root: URL) -> Bool {
         let left = localFile(a, under: root)
         guard left >= 0 else { return false }
         defer { close(left) }
@@ -117,6 +117,7 @@ enum DownloadAudit {
     }
 
     static func validate(_ item: SpecialtyArtifact) -> Bool {
+        if item.kind.document { return DocumentAudit.validate(item) }
         guard let proof = item.download else { return !item.kind.isDownload }
         guard item.kind.isDownload, ["Downloads","Desktop"].contains(proof.root.lastPathComponent),
               item.kind != .downloadArchive || proof.extracted || proof.manualOnly == true else { return false }
@@ -135,7 +136,7 @@ enum DownloadAudit {
 
     private static func inventory(_ root: URL, now: Date, issues: inout [String:String]) throws -> [File] {
         var list: [File] = []
-        var remaining = 5000
+        var remaining = 50_000
         func walk(_ folder: URL, depth: Int) throws {
             try Task.checkCancellation()
             if !directory(folder, root: root) {
@@ -196,7 +197,7 @@ enum DownloadAudit {
     }
 
     static func scan(root: URL, storage: CleanupStorage, now: Date = .now,
-                     issues: inout [String:String]) throws -> [SpecialtyCandidate] {
+                     issues: inout [String:String], digests: ScanDigests? = nil) throws -> [SpecialtyCandidate] {
         let files = try inventory(root, now: now, issues: &issues).sorted {
             if $0.info.st_size != $1.info.st_size { return $0.info.st_size > $1.info.st_size }
             if $0.numberedCopy != $1.numberedCopy { return !$0.numberedCopy }
@@ -216,7 +217,7 @@ enum DownloadAudit {
         var pending = Set<URL>()
         for file in files.filter({ $0.reason == nil }) + files.filter({ $0.reason != nil }) where !file.incomplete {
             try Task.checkCancellation()
-            guard file.info.st_size <= budget, selected.count < 100 else {
+            guard file.info.st_size <= budget, selected.count < 2_000 else {
                 issues[root.path] = L("已达到下载文件核对上限")
                 pending.insert(file.url)
                 continue
@@ -224,19 +225,22 @@ enum DownloadAudit {
             selected.append(file)
             budget -= file.info.st_size
         }
-        let busy: Set<String>
-        do { busy = try SpecialtyInspection.busyDownloads(selected.map(\.url)) }
-        catch {
-            try Task.checkCancellation()
-            issues[root.path] = error.localizedDescription
-            busy = Set(selected.map { $0.url.path })
+        var busy = Set<String>()
+        for start in stride(from: 0, to: selected.count, by: 100) {
+            let urls = selected[start...].prefix(100).map(\.url)
+            do { busy.formUnion(try SpecialtyInspection.busyDownloads(urls)) }
+            catch {
+                try Task.checkCancellation()
+                issues[root.path] = error.localizedDescription
+                busy.formUnion(urls.map(\.path))
+            }
         }
         for file in selected {
             try Task.checkCancellation()
             guard !busy.contains(file.url.path) else { continue }
             let snapshot: SpecialtyArtifact
             do {
-                snapshot = try storage.specialtySnapshot(file.url, kind: file.kind, manualRoot: file.reason == nil ? nil : root)
+                snapshot = try storage.specialtySnapshot(file.url, kind: file.kind, manualRoot: file.reason == nil ? nil : root, scanDigests: digests)
             } catch {
                 try Task.checkCancellation()
                 failures[file.url] = error.localizedDescription

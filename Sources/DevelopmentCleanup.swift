@@ -119,14 +119,14 @@ enum XcodeBuildArtifacts {
         return items
     }
 
-    static func preview(output: URL, in root: URL, workspaceRoots: [URL]? = nil) throws -> (workspace: URL, files: [XcodeBuildPreview.File])? {
+    static func preview(output: URL, in root: URL, workspaceRoots: [URL]? = nil, inspected: XcodeBuildPreview? = nil) throws -> (workspace: URL, files: [XcodeBuildPreview.File])? {
         let build = output.deletingLastPathComponent()
         let derived = build.deletingLastPathComponent()
         guard output.lastPathComponent == "Intermediates.noindex", build.lastPathComponent == "Build",
               derived.deletingLastPathComponent().path == root.path,
               try hasLocalRoot(root), isLocalDirectory(derived), hasLocalOutput(output, in: build),
               let workspace = verifiedWorkspace(for: output, allowed: workspaceRoots),
-              let preview = try inspect(output) else { return nil }
+              let preview = try inspected ?? inspect(output) else { return nil }
         return (workspace, preview.files)
     }
 

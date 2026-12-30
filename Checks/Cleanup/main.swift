@@ -257,6 +257,20 @@ private func testXcode() throws {
     try require(restored.done == 1 && restored.skipped == 1, "restore must preserve a replacement")
     try require(try Data(contentsOf: arm) == Data("replacement".utf8), "restore overwrote a replacement")
     try require(try storage.history().receipts.first(where: { $0.id == retry.id })?.remaining == 1, "conflicting original lost receipt")
+    for n in 0..<256 { _ = try add("arm64/fixture-\(n).o", to: output, data: data) }
+    let inspected = try XcodeBuildArtifacts.scan(root: derived).first { $0.path == output.path }?.xcodePreview
+    try require(inspected != nil, "no Xcode preview")
+    let frozen = try storage.previewXcode(at: output, inspected: inspected)
+    try require(frozen.entries.count == 257, "expected all verified objects")
+    let late = try add("arm64/late.o", to: output, data: data)
+    let start = ContinuousClock.now
+    let all = HomeBatch(plans: [frozen], files: []).execute(using: storage)
+    try require(all.moved == 257 && all.issues.isEmpty && files.fileExists(atPath: late.path), "frozen selection violated")
+    print("257 Xcode objects, elapsed", start.duration(to: .now))
+    let pages = try storage.history().receipts.filter { $0.remaining > 0 && $0.id != retry.id }
+    try require(pages.count == 3, "expected three independent receipts")
+    let count = try pages.map { try storage.restore($0).done }.reduce(0,+)
+    try require(count == 257 && files.fileExists(atPath: unknown.path), "restore failed")
     print("Xcode cleanup checks passed (isolated Trash, two nested paths, change, busy and restore conflict).")
 }
 

@@ -152,18 +152,22 @@ enum ScheduledCheckCore {
         guard configuration.enabled, capacity > 0, available >= 0, available <= capacity,
               (1...100).contains(configuration.freePercent), configuration.minimumBytes > 0,
               Double(available) / Double(capacity) <= Double(configuration.freePercent) / 100 else { return nil }
-        let plan = try plans().filter { $0.directory.device == volumeDevice && $0.bytes >= configuration.minimumBytes }.max {
-            $0.bytes == $1.bytes ? $0.source.path > $1.source.path : $0.bytes < $1.bytes
+        // One frozen inventory per source. Do not count a repeated preview twice.
+        var sources = [String: CleanupPlan]()
+        for plan in try plans() where plan.directory.device == volumeDevice && !plan.entries.isEmpty {
+            if (sources[plan.source.path]?.bytes ?? 0) < plan.bytes { sources[plan.source.path] = plan }
         }
-        guard let plan else { return nil }
-        let digest = digest(String(volumeDevice) + ":" + plan.source.standardizedFileURL.path)
-        let entries = plan.entries.map { entry in
+        let ordered = sources.values.sorted { $0.source.path < $1.source.path }
+        let total = ordered.reduce(Int64(0)) { $0 + $1.bytes }
+        guard let plan = ordered.first, total >= configuration.minimumBytes else { return nil }
+        let digest = digest(String(volumeDevice) + ":" + ordered.map { $0.source.path }.joined(separator: "\0"))
+        let entries = ordered.flatMap(\.entries).map { entry in
             let value = entry.identity
             // ctime changes during Trash moves and restoration; the file itself need not have changed.
             return Self.digest("\(value.device):\(value.inode):\(value.size):\(value.modified):\(value.modifiedNS)")
         }.sorted()
-        let signature = ([digest, String(plan.bytes)] + entries).joined(separator: "|")
-        return ScheduledCleanupSuggestion(bytes: plan.bytes, availableBytes: available, signature: signature, title: plan.title)
+        let signature = ([digest, String(total)] + entries.prefix(512)).joined(separator: "|")
+        return ScheduledCleanupSuggestion(bytes: total, availableBytes: available, signature: signature, title: ordered.count == 1 ? plan.title : L("构建缓存与编译产物"))
     }
 
     static func shouldRemind(_ suggestion: ScheduledCleanupSuggestion, previousSignature: String?) -> Bool {
@@ -213,7 +217,7 @@ enum ScheduledCheckCore {
         for item in candidates.prefix(2) {
             try Task.checkCancellation()
             guard (try? storage.xcodeIsBusy()) == false else { break }
-            if let plan = try? storage.previewXcode(at: URL(fileURLWithPath: item.path, isDirectory: true), workspaceRoots: workspaceRoots) {
+            if let plan = try? storage.previewXcode(at: URL(fileURLWithPath: item.path, isDirectory: true), workspaceRoots: workspaceRoots, inspected: item.xcodePreview) {
                 plans.append(plan)
             }
         }

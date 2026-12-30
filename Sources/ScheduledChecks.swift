@@ -16,6 +16,7 @@ final class ScheduledChecks: NSObject, ObservableObject, UNUserNotificationCente
         notificationStatus == .authorized || notificationStatus == .provisional
     }
     var needsPermission: Bool { notificationStatus == .notDetermined }
+    var showResults: (() -> Void)?
     var showSettings: (() -> Void)?
     var canCheck: () -> Bool = { true }
 
@@ -244,8 +245,31 @@ final class ScheduledChecks: NSObject, ObservableObject, UNUserNotificationCente
         await MainActor.run { openNotification(identifier: identifier, action: action) }
     }
 
+    func notifyCompletion(_ feedback: TaskFeedback) {
+        guard let center = notificationCenter else { return }
+        Task {
+            do {
+                var status = await center.notificationSettings().authorizationStatus
+                if status == .notDetermined {
+                    _ = try await center.requestAuthorization(options: [.alert])
+                    status = await center.notificationSettings().authorizationStatus
+                }
+                applyNotificationStatus(status)
+                guard notificationsEnabled else { return }
+                let content = UNMutableNotificationContent()
+                content.title = feedback.title
+                content.body = feedback.body
+                let request = UNNotificationRequest(identifier: feedback.identifier, content: content, trigger: nil)
+                try await center.add(request)
+            } catch {
+                Self.notificationLog.error("Task notification failed: \((error as NSError).code)")
+            }
+        }
+    }
+
     func openNotification(identifier: String, action: String) {
-        guard identifier == Self.reminderID, action == UNNotificationDefaultActionIdentifier else { return }
-        showSettings?()
+        guard action == UNNotificationDefaultActionIdentifier else { return }
+        if identifier == Self.reminderID { showSettings?() }
+        else if TaskFeedback.identifiers.contains(identifier) { showResults?() }
     }
 }

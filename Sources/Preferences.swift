@@ -13,6 +13,7 @@ final class GladePreferences: ObservableObject {
     @Published private(set) var menuBarIcon: MenuBarIcon
     @Published var page: Page = .general
     @Published var error: String?
+    @Published var loginFailure: String?
     var menuBarIconChanged: (() -> Void)?
     let scheduledChecks: ScheduledChecks
     private let dockKey = "showDockIcon"
@@ -74,14 +75,25 @@ final class GladePreferences: ObservableObject {
     func refreshLogin() { loginStatus = SMAppService.mainApp.status }
 
     func setLogin(_ enabled: Bool) {
+        refreshLogin()
+        loginFailure = nil
+        if enabled && loginStatus == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+            return
+        }
+        if enabled == (loginStatus == .enabled) && loginStatus != .requiresApproval { return }
         do {
             if enabled { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
         } catch {
-            refreshLogin()
-            if loginStatus != .requiresApproval { self.error = error.localizedDescription }
+            let failure = error as NSError
+            NSLog("Glade login item: %@ (%ld)", failure.domain, failure.code)
         }
         refreshLogin()
+        if enabled && loginStatus == .requiresApproval { return }
+        if enabled ? loginStatus != .enabled : [.enabled, .requiresApproval].contains(loginStatus) {
+            loginFailure = L("无法更改登录项。请在系统设置中检查 Glade，移除旧版登录项后重试。")
+        }
     }
 
     func setLanguage(_ target: GladeLanguage) {
@@ -163,6 +175,12 @@ private struct PreferencesView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             preferences.refreshLogin()
         }
+        .alert(L("无法更改登录时启动设置"), isPresented: Binding(
+            get: { preferences.loginFailure != nil }, set: { if !$0 { preferences.loginFailure = nil } }
+        )) {
+            Button(L("打开登录项设置")) { SMAppService.openSystemSettingsLoginItems() }
+            Button(L("取消"), role: .cancel) {}
+        } message: { Text(preferences.loginFailure ?? "") }
         .alert(L("无法应用设置"), isPresented: Binding(get: { preferences.error != nil }, set: { if !$0 { preferences.error = nil } })) {
             Button(L("好"), role: .cancel) { preferences.error = nil }
         } message: { Text(preferences.error ?? "") }
@@ -191,7 +209,7 @@ private struct PreferencesView: View {
                 .padding(.bottom, 7)
             VStack(spacing: 0) {
                 settingToggle(L("登录时启动"), detail: L("登录 macOS 后自动打开 Glade"), icon: "power",
-                              value: Binding(get: { [.enabled, .requiresApproval].contains(preferences.loginStatus) },
+                              value: Binding(get: { preferences.loginStatus == .enabled },
                                              set: preferences.setLogin))
                 rule.padding(.horizontal, 14)
                 settingToggle(L("在 Dock 中隐藏 Glade"), detail: L("隐藏后可从菜单栏打开 Glade"), icon: "dock.rectangle",
@@ -362,7 +380,6 @@ private struct ScheduledChecksSettings: View {
             VStack(alignment: .leading, spacing: 12) {
                 rules
                 reminders
-                growth
             }
             .padding(.top, 12)
             .padding(.bottom, 10)
@@ -405,81 +422,12 @@ private struct ScheduledChecksSettings: View {
                     .padding(.horizontal, 9).padding(.vertical, 4)
                     .background(control, in: RoundedRectangle(cornerRadius: 5))
             } else if checks.config.enabled && checks.notificationStatus == .denied {
-                Text(L("系统通知已关闭，清理候选仍会显示在这里。"))
+                Text(L("系统通知已关闭，可在首页查看清理建议。"))
             }
-            if let suggestion = checks.suggestion {
-                Text(suggestion.title).fontWeight(.semibold)
-                Text(L("启动盘可用 %@，本批可移到废纸篓 %@。", sizeText(suggestion.availableBytes), sizeText(suggestion.bytes)))
-                    .textSelection(.enabled)
-            }
-            if let error = checks.error { Text(error).textSelection(.enabled) }
+
         }
         .font(.system(size: 11.5))
         .foregroundStyle(muted)
-    }
-
-    private var growth: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 8) {
-                Text(L("项目占用增长")).font(.system(size: 13, weight: .semibold))
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                if checks.checking {
-                    ProgressView().controlSize(.small).accessibilityLabel(L("正在检查项目占用…"))
-                }
-                Button(L("现在检查"), action: checks.checkNow)
-                    .buttonStyle(.plain).disabled(checks.checking)
-                    .font(.system(size: 12, weight: .medium))
-                    .padding(.horizontal, 9).padding(.vertical, 5)
-                    .background(control, in: RoundedRectangle(cornerRadius: 5))
-            }
-            Text(L("仅在手动查看项目时检查「文稿」中的项目。")).font(.system(size: 11.5)).foregroundStyle(muted)
-            if let snapshot = checks.snapshot {
-                let current = snapshot.checkedAt.formatted(date: .abbreviated, time: .shortened)
-                let period = snapshot.previousCheckedAt.map {
-                    L("对照 %@ 至 %@", $0.formatted(date: .abbreviated, time: .shortened), current)
-                } ?? L("检查时间 %@", current)
-                Text(period).font(.system(size: 11.5)).foregroundStyle(muted)
-                if snapshot.limited {
-                    Text(L("本次仅检查已发现项目中的一部分。")).font(.system(size: 11.5)).foregroundStyle(muted)
-                }
-                if snapshot.growth.isEmpty {
-                    Text(L("本次未读取到项目占用。")).font(.system(size: 12)).foregroundStyle(muted)
-                } else {
-                    LazyVStack(spacing: 0) {
-                        ForEach(snapshot.growth) { item in
-                            if item.id != snapshot.growth.first?.id { divider }
-                            projectRow(item)
-                        }
-                    }
-                    .background(surface, in: RoundedRectangle(cornerRadius: 9))
-                }
-            } else {
-                Text(L("首次检查会建立基线，下次检查后可比较占用变化。"))
-                    .font(.system(size: 11.5)).foregroundStyle(muted)
-            }
-        }
-    }
-
-    private func projectRow(_ item: ScheduledProjectGrowth) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "folder").foregroundStyle(muted).accessibilityHidden(true)
-            Text(item.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(item.id)
-            Spacer(minLength: 6)
-            Text(sizeText(item.bytes)).monospacedDigit().foregroundStyle(muted)
-            Text(growthTitle(item)).monospacedDigit().fontWeight(.medium)
-                .frame(minWidth: 76, alignment: .trailing)
-        }
-        .font(.system(size: 12))
-        .padding(.horizontal, 12)
-        .frame(minHeight: 34)
-    }
-
-    private func growthTitle(_ item: ScheduledProjectGrowth) -> String {
-        if item.partial { return L("数据不完整") }
-        guard let change = item.change else { return L("暂无对照") }
-        if change == 0 { return L("无变化") }
-        return (change > 0 ? "+" : "−") + sizeText(Int64(change.magnitude))
     }
 
     private var divider: some View { Rectangle().fill(line).frame(height: 0.5).padding(.horizontal, 12) }

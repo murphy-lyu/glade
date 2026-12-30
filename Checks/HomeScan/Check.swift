@@ -2,7 +2,7 @@ import Foundation
 
 @main
 enum HomeScanCheck {
-    static func main() async throws {
+    @MainActor static func main() async throws {
         let files = FileManager.default
         let root = URL(fileURLWithPath: "/private/tmp/glade-home-\(UUID())", isDirectory: true)
         defer { try? files.removeItem(at: root) }
@@ -32,6 +32,15 @@ enum HomeScanCheck {
         precondition(discovery.issues.isEmpty && discovery.paths.map(\.path) == [index.path])
         let limited = SpecialtyInspection.discover(home: discoveryHome, directoryLimit: 2)
         precondition(limited.paths.map(\.path) == [index.path] && limited.issues[project.path] != nil)
+        for i in 1...36 {
+            let location = derived.deletingLastPathComponent().appendingPathComponent("Sample-\(i)")
+            try files.createDirectory(at:location.appendingPathComponent("Index.noindex"),withIntermediateDirectories:true)
+            try Data().write(to:location.appendingPathComponent("info.plist"))
+        }
+        let many = SpecialtyInspection.discover(home: discoveryHome)
+        precondition(many.paths.count == 37 && many.issues.isEmpty)
+        let reviewed = try await HomeScan.inspect([.caches], storage: store, project: nil, review: many.paths, home: root)
+        precondition(reviewed.files(for: .caches).count == 37 && reviewed.eligibleBytes == 0)
         let tar = Process()
         tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         let archive = root.appendingPathComponent("fixture.zip")
@@ -45,7 +54,7 @@ enum HomeScanCheck {
             try data.write(to: file)
             try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -900)], ofItemAtPath: file.path)
         }
-        precondition(ScanCategory.defaults == [.builds, .gradle, .archives, .caches])
+        precondition(ScanCategory.defaults == [.builds, .gradle, .projects, .archives, .caches])
         let emptyImages = try AndroidSystemImages.scan(home: root, environment: [:])
         precondition(emptyImages.count == 1 && emptyImages.first?.emptyResult == true)
         let unknown = try AndroidSystemImages.scan(home: root, environment: ["ANDROID_HOME":"relative"])
@@ -73,9 +82,15 @@ enum HomeScanCheck {
             await updates.append($0)
         }
         let steps = await updates.values
-        precondition(steps.map(\.active) == [.builds, .gradle, .archives, nil])
+        precondition(ScanCategory.allCases == [
+            .gradle, .projects, .archives, .images,
+            .builds, .caches, .runtimes,
+            .downloads, .desktop, .duplicates, .largeFiles
+        ])
+        precondition(steps.map(\.active) == [.gradle, .archives, .builds, nil])
         precondition(steps.map { $0.completed.count } == [0,1,2,3])
-        precondition(steps[1].snapshot.eligibleBytes == 0 && steps[2].snapshot.eligibleBytes > 0)
+        precondition(steps[0].snapshot.eligibleBytes == 0 && steps[1].snapshot.eligible(.gradle) > 0)
+        precondition(steps[2].snapshot.eligibleBytes == steps[1].snapshot.eligibleBytes)
         precondition(steps[3].snapshot.eligibleBytes == steps[2].snapshot.eligibleBytes)
         let none = try await HomeScan.inspect([.builds], storage: store, project: nil, review: [], home: root)
         precondition(none.plans.isEmpty && none.artifacts.isEmpty)
@@ -84,16 +99,63 @@ enum HomeScanCheck {
         let artifact = try store.specialtyStore.specialtySnapshot(archive, kind: .ndk27)
         scan.artifacts.append(.init(url: archive, kind: .ndk27, bytes: artifact.bytes, artifact: artifact, reason: "fixture"))
         let recommended = scan.batch(scan.recommended)
-        precondition(recommended.count == 128 && recommended.files.isEmpty)
+        precondition(recommended.count == 129 && recommended.files.isEmpty)
         let combined = scan.batch(scan.recommended.union(scan.ids(for: .archives)))
-        precondition(combined.count == 129 && combined.bytes == recommended.bytes + artifact.bytes)
-        precondition(scan.eligibleBytes > combined.bytes && scan.batch([]).count == 0)
+        precondition(combined.count == 130 && combined.bytes == recommended.bytes + artifact.bytes)
+        precondition(scan.eligibleBytes == combined.bytes && scan.batch([]).count == 0)
         let (count, failure) = recommended.move(using: store)
-        precondition(count == 128 && failure == nil && files.fileExists(atPath: archive.path))
-        let receipt = try store.history().receipts.first!
-        let restored = try store.restore(receipt)
+        precondition(count == 129 && failure == nil && files.fileExists(atPath: archive.path))
+        let receipts = try store.history().receipts
+        let empty = try store.preview()
+        precondition(receipts.count == 2 && empty.entries.isEmpty)
+        let restored = try receipts.map { try store.restore($0).done }.reduce(0,+)
         let fresh = try store.preview()
-        precondition(restored.done == 128 && fresh.eligibleBytes == scan.plans[0].eligibleBytes)
+        precondition(restored == 129 && fresh.eligibleBytes == scan.plans[0].eligibleBytes)
+        var checks = 0
+        let stopped = HomeBatch(plans: [fresh], files: []).execute(using: store) {
+            checks += 1
+            return checks > 1
+        }
+        precondition(stopped.moved == 128 && stopped.issues.count == 1)
+        let pending = try store.history().receipts.first { $0.remaining > 0 }!
+        let returned = try store.restore(pending)
+        precondition(returned.done == 128)
+        let journal = store.specialtyStore
+        let oversized = CleanupReport(issues: Array(repeating: .init(path: String(repeating:"长",count:200),bytes:42,failed:true,reason:"test"),count:2000))
+        try journal.saveIssues(oversized)
+        try Data("{}".utf8).write(to: journal.journal.appendingPathComponent("broken.issues"))
+        let history = try journal.issueHistory()
+        precondition(history.unreadable == 1 && history.reports.count == 2 && history.reports.flatMap(\.issues).count == 2001)
+        var partial = HomeScan()
+        partial.projects = [ProjectProducts(root: root)]
+        partial.projects[0].incomplete = true
+        precondition(partial.partial && partial.hasIssue(.projects) && TaskFeedback.scan(partial).warning)
+        let suite = "glade.feedback." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        defaults.set(["gradle"], forKey:ScanCategory.key)
+        let model = ScanModel(cleanup:store, defaults:defaults)
+        var feedback = [TaskFeedback]()
+        model.taskFeedback = { if let value = $0 { feedback.append(value) } }
+        let cancelStart = ContinuousClock.now
+        model.scan()
+        model.cancel()
+        while model.running { try await Task.sleep(for:.milliseconds(20)) }
+        print("Cancel latency", cancelStart.duration(to: .now))
+        precondition(feedback.isEmpty)
+        model.scan()
+        while model.running { try await Task.sleep(for:.milliseconds(20)) }
+        precondition(feedback.count == 1 && !feedback[0].warning)
+        model.performCleanup()
+        while model.cleanupRunning { try await Task.sleep(for:.milliseconds(20)) }
+        precondition(feedback.map(\.identifier) == TaskFeedback.identifiers && !feedback[1].warning)
+        precondition(model.lastMovedBytes == fresh.bytes && model.freeSpaceChange != nil)
+        let rebuilt = cache.appendingPathComponent(fresh.entries[0].name)
+        try data.write(to: rebuilt)
+        try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -900)], ofItemAtPath: rebuilt.path)
+        model.scan()
+        while model.running { try await Task.sleep(for:.milliseconds(20)) }
+        precondition(model.report?.replacedCount == 1)
         print("Home scan passed: scope, defaults, aggregate, 128/129, excluded archive, restore")
     }
 }

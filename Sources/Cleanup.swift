@@ -60,6 +60,16 @@ struct CleanupPlan: Codable, Identifiable, Equatable {
     var isXcode: Bool { xcodeWorkspace != nil }
     var title: String { isXcode ? L("Xcode 编译产物") : L("Gradle 构建缓存") }
     var bytes: Int64 { entries.reduce(0) { $0 + $1.identity.allocated } }
+    // Split only the frozen preview. Never enumerate new files during a cleanup.
+    var journalBatches: [CleanupPlan] {
+        guard entries.count > 128 else { return [self] }
+        return stride(from: 0, to: entries.count, by: 128).map { start in
+            let slice = Array(entries[start...].prefix(128))
+            return CleanupPlan(id: start == 0 ? id : UUID(), created: created, source: source,
+                               directory: directory, entries: slice, eligibleCount: slice.count,
+                               xcodeWorkspace: xcodeWorkspace)
+        }
+    }
     var trashName: String { "Glade-\(id.uuidString)" }
 }
 
@@ -94,8 +104,31 @@ struct CleanupOutcome: Codable {
     let done: Int
     let skipped: Int
     let unexpected: Int
+    var completedIndices: [Int]? = nil
+    var unexpectedIndex: Int? = nil
     var trashName: String? = nil
     var note: String? = nil
+}
+
+// In-memory hints for foreground scans only. Never use a cached digest in
+// an execution, restore, keeper comparison or post-move check.
+final class ScanDigests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values = [String: (CleanupIdentity, String)]()
+    func digest(path: String, identity: CleanupIdentity, file: Int32) throws -> String {
+        let previous = lock.withLock { values[path] }
+        if let previous, previous.0 == identity { return previous.1 }
+        let result = try DownloadAudit.hash(file)
+        var info = stat()
+        guard fstat(file, &info) == 0, CleanupIdentity(info) == identity else {
+            throw CleanupError(L("扫描期间文件有变化，请重新扫描。"))
+        }
+        lock.withLock {
+            if values.count >= 4096 { values.removeAll(keepingCapacity: true) }
+            values[path] = (identity, result)
+        }
+        return result
+    }
 }
 
 struct CleanupStorage {
@@ -133,19 +166,20 @@ struct CleanupStorage {
             return $0.identity.allocated > $1.identity.allocated
         }
         return CleanupPlan(id: UUID(), created: Date(), source: source, directory: directoryIdentity,
-                           entries: Array(entries.prefix(128)), eligibleCount: entries.count,
+                           entries: entries, eligibleCount: entries.count,
                            eligibleBytes: entries.reduce(0) { $0 + $1.identity.allocated })
     }
 
-    func previewXcode(at output: URL, workspaceRoots: [URL]? = nil) throws -> CleanupPlan {
+    func previewXcode(at output: URL, workspaceRoots: [URL]? = nil, inspected: XcodeBuildPreview? = nil) throws -> CleanupPlan {
         guard let root = xcodeRoot, validXcodeSource(output),
-              let preview = try XcodeBuildArtifacts.preview(output: output, in: root, workspaceRoots: workspaceRoots) else {
+              let preview = try XcodeBuildArtifacts.preview(output: output, in: root, workspaceRoots: workspaceRoots, inspected: inspected) else {
             throw CleanupError(L("无法核实此 Xcode 编译目录或工程归属。"))
         }
         let directory = try openDirectory(output)
         defer { close(directory) }
         let identity = CleanupIdentity(try directoryInfo(directory, privateDirectory: false))
-        let entries = preview.files.compactMap { file -> CleanupEntry? in
+        let entries = try preview.files.compactMap { file -> CleanupEntry? in
+            try Task.checkCancellation()
             guard validXcodeName(file.relativePath), let identity = try? sourceEntry(
                 file.relativePath, in: directory, isXcode: true
             ) else { return nil }
@@ -155,7 +189,7 @@ struct CleanupStorage {
             return $0.identity.allocated > $1.identity.allocated
         }
         return CleanupPlan(id: UUID(), created: Date(), source: output, directory: identity,
-                           entries: Array(entries.prefix(128)), eligibleCount: entries.count, xcodeWorkspace: preview.workspace,
+                           entries: entries, eligibleCount: entries.count, xcodeWorkspace: preview.workspace,
                            eligibleBytes: entries.reduce(0) { $0 + $1.identity.allocated })
     }
 
@@ -178,6 +212,8 @@ struct CleanupStorage {
             try writeJournal(CleanupManifest(plan: plan, batch: batchIdentity), name: filename, in: journalDirectory)
 
             var done = 0
+            var completedIndices = [Int]()
+            var unexpectedIndex: Int?
             var unexpected = 0
             for (index, entry) in plan.entries.enumerated() {
                 guard sourceIsCurrent(), currentObject(batch, under: journalDirectory, name: plan.trashName) else { break }
@@ -194,10 +230,12 @@ struct CleanupStorage {
                     }
                     return move(staged, from: batch, to: parent, as: name) ? 0 : -1
                 }
-                if result == 1 { done += 1 }
-                if result == -1 { unexpected += 1; break }
+                if result == 1 { done += 1; completedIndices.append(index) }
+                if result == -1 { unexpectedIndex = index; unexpected += 1; break }
             }
             var outcome = CleanupOutcome(done: done, skipped: plan.entries.count - done - unexpected, unexpected: unexpected)
+            outcome.completedIndices = completedIndices
+            outcome.unexpectedIndex = unexpectedIndex
             if done > 0 && unexpected == 0 {
                 do {
                     guard fsync(batch) == 0, fsync(cache) == 0,
@@ -817,41 +855,137 @@ extension CleanupStorage {
              usesSystemTrash: usesSystemTrash)
     }
 
-    func specialtySnapshot(_ url: URL, kind: SpecialtyKind, manualRoot: URL? = nil) throws -> SpecialtyArtifact {
+    func specialtySnapshot(_ url: URL, kind: SpecialtyKind, manualRoot: URL? = nil, scanDigests: ScanDigests? = nil) throws -> SpecialtyArtifact {
         let parentURL = url.deletingLastPathComponent()
         let parent = try openDirectory(parentURL)
         defer { close(parent) }
         let parentIdentity = CleanupIdentity(try directoryInfo(parent, privateDirectory: false))
-        let format = kind == .xcodeCache ? url.lastPathComponent : ""
+        let format = kind == .swiftModules ? "SwiftModules" : kind == .privateNDK ? "privateNDK" : kind == .androidIntermediate || kind == .xcodeCache ? url.lastPathComponent : ""
         let (identity, signature, bytes) = try specialtySignature(parent, name: url.lastPathComponent,
-                                                                  format: format, device: parentIdentity.device, digest: kind.isDownload,
-                                                                  allowGroupWrite: DownloadAudit.manualInstaller(url, kind: kind, root: manualRoot))
+                                                                  format: format, device: parentIdentity.device, digest: kind.document || kind.isDownload || kind.projectCopy,
+                                                                  allowGroupWrite: DownloadAudit.manualInstaller(url, kind: kind, root: manualRoot),
+                                                                  scanHint: scanDigests.map { ($0, url.path) })
         guard currentPath(parent, at: parentURL) else { throw specialtyChanged() }
         return .init(url: url, kind: kind, identity: identity, parent: parentIdentity, fingerprint: signature, bytes: bytes)
     }
 
+    func saveIssues(_ report: CleanupReport) throws {
+        guard !report.issues.isEmpty else { return }
+        let directory = try openJournal()
+        defer { close(directory) }
+        // Split on actual encoded size, including escaped and multibyte paths.
+        func persist(_ page: CleanupReport) throws {
+            if try JSONEncoder().encode(page).count < 1_000_000 {
+                try writeJournal(page, name: UUID().uuidString + ".issues", in: directory)
+                return
+            }
+            let mid = page.issues.count / 2
+            guard mid > 0 else { throw CleanupError(L("清理记录大小无效。")) }
+            var first = page, rest = page
+            first.issues = Array(page.issues.prefix(mid))
+            rest.issues = Array(page.issues.dropFirst(mid))
+            rest.moved = 0
+            rest.movedBytes = 0
+            try persist(first)
+            try persist(rest)
+        }
+        try persist(report)
+    }
+
+    func issueReports() throws -> [CleanupReport] {
+        try issueHistory().reports
+    }
+
+    func issueHistory() throws -> (reports: [CleanupReport], unreadable: Int) {
+        guard FileManager.default.fileExists(atPath: journal.path) else { return ([], 0) }
+        let directory = try openJournal()
+        defer { close(directory) }
+        var reports = [CleanupReport]()
+        var unreadable = 0
+        for name in try names(in: directory) where name.hasSuffix(".issues") {
+            do {
+                reports.append(try JSONDecoder().decode(CleanupReport.self, from: readRecord(name, in: directory)))
+            } catch { unreadable += 1 }
+        }
+        // Shards share the original event timestamp. Only the first carries moved totals.
+        let events = Dictionary(grouping: reports, by: \.date).values.compactMap { pages -> CleanupReport? in
+            guard var event = pages.first else { return nil }
+            for page in pages.dropFirst() {
+                event.moved += page.moved
+                event.movedBytes += page.movedBytes
+                event.issues += page.issues
+            }
+            return event
+        }
+        return (events.sorted { $0.date > $1.date }, unreadable)
+    }
+
     func moveSpecialty(_ artifacts: [SpecialtyArtifact],
+                       onIssue: ((SpecialtyArtifact, Bool, String) -> Void)? = nil,
                        busy override: ((SpecialtyArtifact) throws -> Bool)? = nil) throws -> UUID {
         guard (1...24).contains(artifacts.count), Set(artifacts.map(\.id)).count == artifacts.count,
               !artifacts.contains(where: { item in artifacts.contains { $0.id.hasPrefix(item.id + "/") } }) else {
             throw specialtyChanged()
         }
-        // One preflight for the batch, then a fresh per-file probe immediately before rename.
+        let direct = artifacts.allSatisfy { $0.kind.projectFile }
+        // Filter once per probe, not once per module. Keep the entire common
+        // ancestor so an open sibling under build/ or a worktree still blocks.
+        let roots = artifacts.compactMap { item -> String? in
+            if item.kind == .swiftModules { return item.url.path }
+            if item.kind == .androidIntermediate { return ProjectProducts.module(item.url).path }
+            return item.survivor?.root.path
+        }
+        var common = roots.first ?? "/"
+        while common != "/" && !roots.allSatisfy({ $0 == common || $0.hasPrefix(common + "/") }) {
+            common = (common as NSString).deletingLastPathComponent
+            if common.isEmpty { common = "/" }
+        }
+        func activePaths(ignoringParent: String? = nil) throws -> [String] {
+            let paths = try ProjectProducts.handles(ignoringParent: ignoringParent)
+            return common == "/" ? paths : paths.filter { $0.hasPrefix(common) }
+        }
         let busy = override ?? SpecialtyInspection.inUse
-        if override == nil {
-            let downloads = artifacts.filter { $0.kind.isDownload }.map(\.url)
-            guard try SpecialtyInspection.busyDownloads(downloads).isEmpty else { throw specialtyChanged() }
+        let preflight = roots.isEmpty ? [] : try activePaths()
+        // A missing download must not turn the occupancy probe for its siblings into an error.
+        let downloads = artifacts.filter { $0.kind.isDownload && DownloadAudit.validate($0) }.map(\.url)
+        let validatedDownloads = Set(downloads.map(\.path))
+        let busyDownloads = override == nil ? try SpecialtyInspection.busyDownloads(downloads) : []
+        // Keep original journal indices stable even when a source becomes ineligible.
+        var accepted = [Int]()
+        for (index, item) in artifacts.enumerated() {
+            do {
+                if item.kind.projectCopy {
+                    guard let keeper = item.survivor, !artifacts.contains(where: { $0.url.path == keeper.url.path }),
+                          try ProjectRetirement.valid(item, storage: self, handles: { preflight }) else { throw specialtyChanged() }
+                }
+                guard !artifacts.contains(where: { $0.id == item.download?.keeper?.path }),
+                      (item.kind.isDownload ? validatedDownloads.contains(item.id) : DownloadAudit.validate(item)), try sameSpecialtySource(item) else {
+                    throw CleanupError(L("文件或保留副本已变化"))
+                }
+                if item.kind == .swiftModules {
+                    guard !preflight.contains(where: { $0 == item.id || $0.hasPrefix(item.id + "/") }) else {
+                        throw CleanupError(L("文件正在使用"))
+                    }
+                } else if item.kind == .androidIntermediate {
+                    guard !ProjectProducts.busy(item.url, paths: preflight) else { throw CleanupError(L("文件正在使用")) }
+                }
+                if busyDownloads.contains(item.id) { throw CleanupError(L("文件正在使用")) }
+                if override != nil || (!item.kind.projectFile && !item.kind.isDownload) {
+                    if try busy(item) { throw CleanupError(L("文件正在使用")) }
+                }
+                accepted.append(index)
+            } catch {
+                guard let onIssue else { throw error }
+                onIssue(item, false, error.localizedDescription)
+            }
         }
-        for artifact in artifacts {
-            guard !artifacts.contains(where: { $0.id == artifact.download?.keeper?.path }),
-                  try ((override == nil && artifact.kind.isDownload) || !busy(artifact)), DownloadAudit.validate(artifact), try sameSpecialtySource(artifact) else { throw specialtyChanged() }
-        }
+        guard !accepted.isEmpty else { throw specialtyChanged() }
 
         let directory = try openJournal()
         defer { close(directory) }
         try lockSpecialty(directory)
         let device = try directoryInfo(directory, privateDirectory: true).st_dev
-        guard artifacts.allSatisfy({ $0.identity.device == device }) else {
+        guard accepted.allSatisfy({ artifacts[$0].identity.device == device }) else {
             throw CleanupError(L("仅支持同一磁盘上的专项清理。"))
         }
         let id = UUID()
@@ -862,25 +996,115 @@ extension CleanupStorage {
                                    staging: CleanupIdentity(try directoryInfo(stage, privateDirectory: true)))
         try writeJournal(batch, name: id.uuidString + ".json", in: directory)
 
-        for (index, artifact) in artifacts.enumerated() {
-            let parentURL = artifact.url.deletingLastPathComponent()
-            let parent = try openDirectory(parentURL)
-            defer { close(parent) }
-            let leaf = artifact.url.lastPathComponent
-            let target = String(index)
-            guard try ((override == nil && artifact.kind.isDownload) || !busy(artifact)),
-                  artifact.parent.sameObject(as: CleanupIdentity(try directoryInfo(parent, privateDirectory: false))),
-                  currentPath(parent, at: parentURL),
-                  currentObject(stage, under: directory, name: name),
-                  try specialtyMatches(artifact, in: parent, name: leaf, moved: false),
-                  DownloadAudit.validate(artifact),
-                  try (!(artifact.kind.isDownload || artifact.kind == .xcodeCache) || !busy(artifact)),
-                  move(leaf, from: parent, to: stage, as: target) else { throw specialtyChanged() }
-            guard (try? specialtyMatches(artifact, in: stage, name: target, moved: true)) == true else {
-                _ = move(target, from: stage, to: parent, as: leaf)
-                throw specialtyChanged()
+        // Move only an empty container through Finder. The open descriptor remains
+        // bound to its inode. Each project entry then has exactly one rename.
+        var destination: URL?
+        if direct {
+            try writeJournal(name, name: id.uuidString + ".trash", in: directory)
+            let actual = try sendToTrash(name, journalDirectory: directory)
+            if actual != name {
+                try writeJournal(actual, name: id.uuidString + ".trash", in: directory, replacing: true)
             }
-            guard fsync(parent) == 0, fsync(stage) == 0 else { throw failure(L("保存专项清理批次")) }
+            destination = trash.appendingPathComponent(actual)
+        }
+        func destinationValid() -> Bool {
+            if let destination { return currentPath(stage, at: destination) }
+            return currentObject(stage, under: directory, name: name)
+        }
+
+        // Share a fresh process snapshot only inside this short rename burst.
+        // Never reuse the scan or preflight snapshot. Recheck Git per path.
+        var handles = [String]()
+        var expires = ContinuousClock.now
+        func recentHandles(_ item: SpecialtyArtifact) throws -> [String] {
+            if ContinuousClock.now >= expires {
+                handles = try activePaths(ignoringParent: item.url.deletingLastPathComponent().path)
+                expires = ContinuousClock.now + .milliseconds(150)
+            }
+            return handles
+        }
+        func verifiedForMove(_ item: SpecialtyArtifact) throws -> Bool {
+            if item.kind.projectCopy {
+                return try ProjectRetirement.valid(item, storage: self) { try recentHandles(item) }
+            }
+            if item.kind == .swiftModules {
+                guard let repo = ProjectProducts.moduleCacheRepo(item.url),
+                      try ProjectProducts.ignored([item.url], in: repo) else { return false }
+                return try !recentHandles(item).contains { $0 == item.id || $0.hasPrefix(item.id + "/") }
+            }
+            guard item.kind == .androidIntermediate else { return true }
+            guard let repo = ProjectProducts.repository(item.url),
+                  try ProjectProducts.ignored([item.url], in: repo) else { return false }
+            return try !ProjectProducts.busy(item.url, paths: recentHandles(item))
+        }
+
+        var renamed = [Int]()
+        var committed = false
+        defer {
+            if direct && !committed && !renamed.isEmpty {
+                // Never overwrite newly generated files. The journal covers any
+                // entries that cannot safely be returned to their original path.
+                for index in renamed.reversed() {
+                    let item = artifacts[index]
+                    let url = item.url.deletingLastPathComponent()
+                    guard let parent = try? openDirectory(url) else { continue }
+                    defer { close(parent) }
+                    guard let info = try? directoryInfo(parent, privateDirectory: false),
+                          item.parent.sameObject(as: CleanupIdentity(info)), currentPath(parent, at: url),
+                          (try? specialtyMatches(item, in: stage, name: String(index), moved: true)) == true else { continue }
+                    if move(String(index), from: stage, to: parent, as: item.url.lastPathComponent) {
+                        try? writeJournal(true, name: id.uuidString + "-\(index).restore", in: directory, replacing: true)
+                        _ = fsync(parent)
+                    }
+                }
+                _ = fsync(stage)
+            }
+        }
+        for index in accepted {
+            let artifact = artifacts[index]
+            let parentURL = artifact.url.deletingLastPathComponent()
+            guard destinationValid() else { throw CleanupError(L("废纸篓批次目录已变化，清理中止。")) }
+            var moved = false
+            var attempted = false
+            do {
+                let parent = try openDirectory(parentURL)
+                defer { close(parent) }
+                let leaf = artifact.url.lastPathComponent
+                let target = String(index)
+                guard artifact.parent.sameObject(as: CleanupIdentity(try directoryInfo(parent, privateDirectory: false))),
+                      currentPath(parent, at: parentURL),
+                      try specialtyMatches(artifact, in: parent, name: leaf, moved: false),
+                      DownloadAudit.validate(artifact) else { throw CleanupError(L("文件或保留副本已变化")) }
+                if override != nil || !artifact.kind.projectFile {
+                    guard try !busy(artifact) else { throw CleanupError(L("文件正在使用")) }
+                }
+                guard try verifiedForMove(artifact) else { throw CleanupError(L("占用状态或项目归属已变化")) }
+                guard currentPath(parent, at: parentURL), destinationValid() else { throw specialtyChanged() }
+                attempted = true
+                guard move(leaf, from: parent, to: stage, as: target) else { throw failure(L("移到废纸篓")) }
+                moved = true
+                renamed.append(index)
+                // Check the object and its contents. Finder and Spotlight may now open it.
+                guard (try? specialtyMatches(artifact, in: stage, name: target, moved: true)) == true else {
+                    guard currentPath(parent, at: parentURL), destinationValid(),
+                          specialtyNamedIdentity(artifact, in: stage, name: target),
+                          move(target, from: stage, to: parent, as: leaf) else { throw specialtyChanged() }
+                    renamed.removeLast()
+                    moved = false
+                    try writeJournal(true, name: id.uuidString + "-\(index).restore", in: directory, replacing: true)
+                    throw CleanupError(L("移动后校验失败，已原位恢复"))
+                }
+                guard fsync(parent) == 0, fsync(stage) == 0 else { throw failure(L("保存专项清理批次")) }
+            } catch {
+                // A lost destination or ambiguous write is a batch-level fault.
+                guard !moved, destinationValid(), let onIssue else { throw error }
+                onIssue(artifact, attempted, error.localizedDescription)
+            }
+        }
+        guard destinationValid() else { throw CleanupError(L("废纸篓批次目录已变化，清理中止。")) }
+        if direct || renamed.isEmpty {
+            committed = true
+            return id
         }
 
         // The journal also points to the staging directory, so an interrupted or
@@ -894,32 +1118,43 @@ extension CleanupStorage {
     }
 
     func specialtyReceipts() throws -> [SpecialtyReceipt] {
+        try specialtyHistory().receipts
+    }
+
+    func specialtyHistory() throws -> (receipts: [SpecialtyReceipt], unreadable: Int) {
         var info = stat()
-        if lstat(journal.path, &info) != 0 && errno == ENOENT { return [] }
+        if lstat(journal.path, &info) != 0 && errno == ENOENT { return ([], 0) }
         let directory = try openDirectory(journal)
         defer { close(directory) }
         _ = try directoryInfo(directory, privateDirectory: true)
-        return try names(in: directory).compactMap { name -> SpecialtyReceipt? in
+        var unreadable = 0
+        let receipts = try names(in: directory).compactMap { name -> SpecialtyReceipt? in
             guard name.hasSuffix(".json"), let id = UUID(uuidString: String(name.dropLast(5))) else { return nil }
-            let batch = try readSpecialty(id, in: directory)
-            let location = try specialtyLocation(batch, in: directory)
-            defer { if let location { close(location.fd) } }
-            var remaining = 0
-            var restored = 0
-            for (index, artifact) in batch.artifacts.enumerated() {
-                if let location, specialtyNamedIdentity(artifact, in: location.fd, name: String(index)) {
-                    remaining += 1
-                } else if let data = try? readRecord(id.uuidString + "-\(index).restore", in: directory),
-                          (try? JSONDecoder().decode(Bool.self, from: data)) == true,
-                          let parent = try? openDirectory(artifact.url.deletingLastPathComponent()) {
-                    defer { close(parent) }
-                    if specialtyNamedIdentity(artifact, in: parent, name: artifact.url.lastPathComponent) {
-                        restored += 1
+            do {
+                let batch = try readSpecialty(id, in: directory)
+                let location = try specialtyLocation(batch, in: directory)
+                defer { if let location { close(location.fd) } }
+                var remaining = 0
+                var restored = 0
+                for (index, artifact) in batch.artifacts.enumerated() {
+                    if let location, specialtyNamedIdentity(artifact, in: location.fd, name: String(index)) {
+                        remaining += 1
+                    } else if let data = try? readRecord(id.uuidString + "-\(index).restore", in: directory),
+                              (try? JSONDecoder().decode(Bool.self, from: data)) == true,
+                              let parent = try? openDirectory(artifact.url.deletingLastPathComponent()) {
+                        defer { close(parent) }
+                        if specialtyNamedIdentity(artifact, in: parent, name: artifact.url.lastPathComponent) {
+                            restored += 1
+                        }
                     }
                 }
+                return SpecialtyReceipt(batch: batch, remaining: remaining, restored: restored, inTrash: location?.trashed == true)
+            } catch {
+                unreadable += 1
+                return nil
             }
-            return SpecialtyReceipt(batch: batch, remaining: remaining, restored: restored, inTrash: location?.trashed == true)
         }.sorted { $0.batch.date > $1.batch.date }
+        return (receipts, unreadable)
     }
 
     func restoreSpecialty(_ id: UUID) throws -> Int {
@@ -1005,26 +1240,34 @@ extension CleanupStorage {
 
     private func specialtyMatches(_ artifact: SpecialtyArtifact, in parent: Int32,
                                   name: String, moved: Bool) throws -> Bool {
-        let format = artifact.kind == .xcodeCache ? artifact.url.lastPathComponent : ""
+        let format = artifact.kind == .swiftModules ? "SwiftModules" : artifact.kind == .privateNDK ? "privateNDK" : artifact.kind == .androidIntermediate || artifact.kind == .xcodeCache ? artifact.url.lastPathComponent : ""
         let (identity, signature, bytes) = try specialtySignature(parent, name: name, format: format,
-                                                                  device: artifact.identity.device, digest: artifact.kind.isDownload,
+                                                                  device: artifact.identity.device, digest: artifact.kind.document || artifact.kind.isDownload || artifact.kind.projectCopy,
                                                                   allowGroupWrite: DownloadAudit.manualInstaller(artifact.url, kind: artifact.kind, root: artifact.manualDownloadRoot))
         return (moved ? artifact.identity.matchesMovedFile(identity) : artifact.identity == identity)
             && signature == artifact.fingerprint && bytes == artifact.bytes
     }
 
     private func specialtySignature(_ parent: Int32, name: String, format: String,
-                                    device: Int32, digest: Bool, allowGroupWrite: Bool) throws -> (CleanupIdentity, String, Int64) {
+                                    device: Int32, digest: Bool, allowGroupWrite: Bool,
+                                    scanHint: (ScanDigests, String)? = nil) throws -> (CleanupIdentity, String, Int64) {
         if format.isEmpty {
             let fd = try openRegular(parent, name, write: false, allowGroupWrite: allowGroupWrite)
             defer { close(fd) }
             let identity = CleanupIdentity(try regularInfo(fd, allowGroupWrite: allowGroupWrite))
             guard identity.device == device, currentObject(fd, under: parent, name: name) else { throw specialtyChanged() }
-            let fingerprint = digest ? try DownloadAudit.hash(fd) : ""
+            let fingerprint: String
+            if digest, let (cache, path) = scanHint {
+                fingerprint = try cache.digest(path: path, identity: identity, file: fd)
+            } else {
+                fingerprint = digest ? try DownloadAudit.hash(fd) : ""
+            }
             guard CleanupIdentity(try regularInfo(fd, allowGroupWrite: allowGroupWrite)) == identity else { throw specialtyChanged() }
             return (identity, fingerprint, identity.allocated)
         }
-        guard SpecialtyKind.cacheNames.contains(format) else { throw specialtyChanged() }
+        let ndk = format == "privateNDK"
+        let android = ProjectProducts.formats.contains(format)
+        guard format == "SwiftModules" || ndk || android || SpecialtyKind.cacheNames.contains(format) else { throw specialtyChanged() }
         let root = try childDirectory(parent, name)
         defer { close(root) }
         let identity = CleanupIdentity(try directoryInfo(root, privateDirectory: false))
@@ -1034,24 +1277,40 @@ extension CleanupStorage {
         var files = 0
 
         func walk(_ directory: Int32, path: [String]) throws {
-            guard path.count <= 8 else { throw specialtyChanged() }
+            guard path.count <= (android || ndk ? 32 : 8) else { throw specialtyChanged() }
             for leaf in try names(in: directory).sorted() {
                 try Task.checkCancellation()
                 count += 1
                 var info = stat()
                 guard count <= 100_000, fstatat(directory, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0,
-                      info.st_dev == device, info.st_uid == geteuid(), info.st_mode & 0o7022 == 0,
+                      info.st_dev == device, info.st_uid == geteuid(),
+                      (ndk && info.st_mode & S_IFMT == S_IFLNK || info.st_mode & 0o7022 == 0),
                       info.st_flags & UInt32(SF_DATALESS | UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND | SF_RESTRICTED) == 0 else {
                     throw specialtyChanged()
                 }
+                if android && leaf.hasPrefix(".") { throw specialtyChanged() }
                 let relative = path + [leaf]
                 let node = CleanupIdentity(info)
                 let relativePath = relative.joined(separator: "/")
-                let metadata = [String(node.inode), String(node.size), String(node.allocated),
+                let metadata = ndk ? String(info.st_mode) : [String(node.inode), String(node.size), String(node.allocated),
                                 String(node.modified), String(node.modifiedNS), String(node.changed),
                                 String(node.changedNS), String(info.st_mode)].joined(separator: ":")
                 digest.update(data: Data("\(relativePath.utf8.count):\(relativePath):\(metadata)\n".utf8))
                 bytes += node.allocated
+                if ndk && info.st_mode & S_IFMT == S_IFLNK {
+                    // Compare link text only, never follow it. Reject escapes.
+                    var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+                    let n = readlinkat(directory, leaf, &buffer, buffer.count)
+                    guard n > 0, n < buffer.count, buffer[0] != 47 else { throw specialtyChanged() }
+                    let target = String(cString: buffer)
+                    var depth = path.count
+                    for part in target.split(separator: "/") {
+                        if part == ".." { depth -= 1 } else if part != "." { depth += 1 }
+                        guard depth >= 0 else { throw specialtyChanged() }
+                    }
+                    digest.update(data: Data("\(n):\(target)".utf8))
+                    continue
+                }
                 if info.st_mode & S_IFMT == S_IFDIR {
                     let child = try childDirectory(directory, leaf)
                     defer { close(child) }
@@ -1061,8 +1320,12 @@ extension CleanupStorage {
                     let file = try openRegular(directory, leaf, write: false)
                     defer { close(file) }
                     guard CleanupIdentity(try regularInfo(file)) == node,
-                          cacheFile(file, format: format, path: relative, identity: node) else { throw specialtyChanged() }
-                    files += 1
+                          ndk || cacheFile(file, format: format, path: relative, identity: node) else { throw specialtyChanged() }
+                    if ndk {
+                        digest.update(data: Data(try DownloadAudit.hash(file).utf8))
+                        guard CleanupIdentity(try regularInfo(file)) == node else { throw specialtyChanged() }
+                    }
+                    if format != "SwiftModules" || leaf != "modules.timestamp" { files += 1 }
                 }
             }
         }
@@ -1076,6 +1339,23 @@ extension CleanupStorage {
     private func cacheFile(_ fd: Int32, format: String, path: [String], identity: CleanupIdentity) -> Bool {
         guard let name = path.last else { return false }
         let ext = (name as NSString).pathExtension
+        if ProjectProducts.formats.contains(format) {
+            guard path.count >= 2 else { return false }
+            let header = readPrefix(fd, length: 4)
+            switch format {
+            case "dex", "project_dex_archive": return ext == "dex" && header == [100,101,120,10]
+            case "classes" where name == "classes.jar",
+                 "compile_app_classes_jar", "runtime_app_classes_jar":
+                return name == "classes.jar" && path.count >= 3 && header == [80,75,3,4]
+            case "classes", "javac": return ext == "class" && header == [202,254,186,190]
+            case "merged_res": return ext == "flat" && header == [65,65,80,84]
+            default: return false
+            }
+        }
+        if format == "SwiftModules" && name != "modules.timestamp" {
+            if ["pcm","swiftmodule"].contains(ext) && XcodeBuildArtifacts.compilerHeader(fd, extension: ext) { return true }
+            return ext == "swiftmodule" && Self.prebuiltModuleRecord(fd, name: name, size: identity.size)
+        }
         if name == "modules.timestamp" { return identity.size == 0 }
         let magic = readPrefix(fd, length: 4)
         switch format {
@@ -1091,6 +1371,22 @@ extension CleanupStorage {
             return false
         default: return false
         }
+    }
+
+    // Swift also caches YAML references to prebuilt SDK modules. Never open
+    // paths supplied by the record, or accept an arbitrary YAML file.
+    static func prebuiltModuleRecord(_ fd: Int32, name: String, size: Int64) -> Bool {
+        guard size > 0, size <= 1_048_576,
+              let split = name.lastIndex(of: "-") else { return false }
+        var data = [UInt8](repeating: 0, count: Int(size))
+        guard pread(fd, &data, data.count, 0) == data.count,
+              let text = String(bytes: data, encoding: .utf8),
+              text.hasPrefix("---\npath:"), text.contains("\ndependencies:\n"),
+              text.contains("\nversion:"), text.hasSuffix("...\n"),
+              let line = text.split(separator: "\n").dropFirst().first,
+              line.contains("/prebuilt-modules/"), line.contains("/" + name[..<split] + ".swiftmodule/"),
+              line.hasSuffix(".swiftmodule'") else { return false }
+        return true
     }
 
     private func specialtyChanged() -> CleanupError {

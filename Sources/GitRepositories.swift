@@ -80,7 +80,7 @@ struct GitRepositoryInventory: Sendable {
             && url.standardizedFileURL.path == url.resolvingSymlinksInPath().path
     }
 
-    private static func hasRepositoryMarker(_ directory: URL) -> Bool {
+    static func hasRepositoryMarker(_ directory: URL) -> Bool {
         let marker = directory.appendingPathComponent(".git")
         var info = stat()
         guard lstat(marker.path, &info) == 0 && info.st_flags & UInt32(SF_DATALESS) == 0 else { return false }

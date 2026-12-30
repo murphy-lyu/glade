@@ -3,7 +3,13 @@ import Darwin
 import Foundation
 
 enum SpecialtyKind: String, Codable, Sendable {
-    case ndk27, ndk25, android35, xcodeCache
+    case ndk27, ndk25, android35, xcodeCache, androidIntermediate
+    case testCopy, testDependency, privateNDK
+
+    case swiftModules, duplicateDocument, largeDocument
+    var document: Bool { self == .duplicateDocument || self == .largeDocument }
+    var projectFile: Bool { self == .swiftModules || projectCopy || self == .androidIntermediate }
+    var projectCopy: Bool { self == .testCopy || self == .testDependency || self == .privateNDK }
     case installer, testPackage, downloadArchive
 
     var isDownload: Bool { self == .installer || self == .testPackage || self == .downloadArchive }
@@ -12,12 +18,19 @@ enum SpecialtyKind: String, Codable, Sendable {
 
     var title: String {
         switch self {
+        case .swiftModules: return L("Swift 模块缓存")
+        case .duplicateDocument: return L("重复文件")
+        case .largeDocument: return L("大文件")
         case .installer: return L("软件安装包")
         case .testPackage: return L("测试安装包")
         case .downloadArchive: return L("下载压缩包")
         case .ndk27: return L("NDK r27 下载包")
         case .ndk25: return L("NDK r25b 下载包")
         case .android35: return L("Android 35 系统镜像下载包")
+        case .testCopy: return L("重复验收文件")
+        case .testDependency: return L("重复测试依赖")
+        case .privateNDK: return L("项目内重复 NDK")
+        case .androidIntermediate: return L("Android 编译中间产物")
         case .xcodeCache: return L("Xcode 编译缓存")
         }
     }
@@ -37,7 +50,7 @@ enum SpecialtyKind: String, Codable, Sendable {
         case .android35:
             (path, size, hash) = ("sys-img/google_apis/arm64-v8a-35_r09.zip", 1_778_933_980,
                 "d2e7c6076e5df54d3677605a324daf9edf813b2808c216bdb1687f6b2b6aed99")
-        case .xcodeCache, .installer, .testPackage, .downloadArchive: return nil
+        case .swiftModules, .duplicateDocument, .largeDocument, .testCopy, .testDependency, .privateNDK, .androidIntermediate, .xcodeCache, .installer, .testPackage, .downloadArchive: return nil
         }
         return .init(url: URL(string: "https://dl.google.com/android/repository/" + path)!, size: size, checksum: hash)
     }
@@ -48,6 +61,7 @@ struct SpecialtyArtifact: Codable, Identifiable, Equatable, Sendable {
     let kind: SpecialtyKind
     let identity: CleanupIdentity
     let parent: CleanupIdentity
+    var survivor: ProjectSurvivor? = nil
     var download: DownloadProof? = nil
     let fingerprint: String
     let bytes: Int64
@@ -147,7 +161,7 @@ enum SpecialtyInspection {
 
     static func discover(home: URL = FileManager.default.homeDirectoryForCurrentUser,
                          project: URL? = nil, archives: Bool = true, xcode: Bool = true,
-                         directoryLimit: Int = 10_000) -> Discovery {
+                         workspaceRoots: [URL] = [], directoryLimit: Int = 10_000) -> Discovery {
         let files = FileManager.default
         let folders = [".local", ".build", ".gradle", "downloads", "download-cache"]
         let ignored: Set<String> = [".git", "node_modules", "vendor", "Pods", "SourcePackages",
@@ -222,7 +236,7 @@ enum SpecialtyInspection {
                 return entries(dir).filter { !$0.lastPathComponent.hasPrefix(".") && !ignored.contains($0.lastPathComponent) && directoryExists($0) }
             }
             return [root] + first + nested
-        } + [project].compactMap { $0 }
+        } + [project].compactMap { $0 } + workspaceRoots
         let worktrees = projects.flatMap { entries($0.appendingPathComponent(".worktrees")).filter(directoryExists) }
 
         for root in projects + worktrees where archives {
@@ -236,8 +250,8 @@ enum SpecialtyInspection {
             for name in folders { inspect(root.appendingPathComponent(name), depth: 3) }
         }
         let ordered = found.sorted { lhs, rhs in lhs.value == rhs.value ? lhs.key.path < rhs.key.path : lhs.value > rhs.value }
-        for entry in ordered.dropFirst(24) { issues[entry.key.path] = L("已达到本次核对上限（24 项）") }
-        return Discovery(paths: ordered.prefix(24).map(\.key), issues: issues)
+        // HomeScan.verify consumes the entire queue with at most two active checks.
+        return Discovery(paths: ordered.map(\.key), issues: issues)
     }
 
     static func expand(_ urls: [URL]) -> [URL] {
@@ -318,7 +332,13 @@ enum SpecialtyInspection {
     }
 
     static func inUse(_ artifact: SpecialtyArtifact) throws -> Bool {
+        if artifact.kind.document { return try hasOpenHandles(artifact) }
         if artifact.kind.isDownload { return try busyDownloads([artifact.url]).contains(artifact.id) }
+        if artifact.kind == .androidIntermediate {
+            guard let repo = ProjectProducts.repository(artifact.url),
+                  try ProjectProducts.ignored([artifact.url], in: repo) else { return true }
+            return try ProjectProducts.busy(artifact.url, paths: ProjectProducts.handles())
+        }
         if artifact.kind == .xcodeCache {
             if try hasOpenHandles(artifact) { return true }
             // An idle Xcode or a compiler for another project is not evidence of use.
@@ -354,9 +374,11 @@ enum SpecialtyInspection {
         return !handles.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private static func checkedCommand(_ program: String, _ arguments: [String],
-                                       acceptsNoMatches: Bool, pathRecords: Bool = false) throws -> String {
+    static func checkedCommand(_ program: String, _ arguments: [String],
+                                       acceptsNoMatches: Bool, pathRecords: Bool = false,
+                                       environment: [String: String]? = nil) throws -> String {
         let command = Process()
+        if let environment { command.environment = environment }
         let output = Pipe()
         command.executableURL = URL(fileURLWithPath: program)
         command.arguments = arguments

@@ -72,6 +72,10 @@ func suggestion(_ plans: [CleanupPlan]) throws -> ScheduledCleanupSuggestion {
     try ScheduledCheckCore.pressureProbe(configuration: config, capacity: 1000, available: 100,
                                          volumeDevice: 2) { plans }!
 }
+let secondSource = CleanupPlan(id: UUID(), created: .now, source: project.appendingPathComponent("more"),
+                               directory: tooSmall.directory, entries: tooSmall.entries, eligibleCount: 2)
+let aggregate = try suggestion([tooSmall, secondSource, tooSmall])
+precondition(aggregate.bytes == 2 * tooSmall.bytes)
 let firstNotice = try suggestion([notThisDisk, tooSmall, base])
 precondition(firstNotice.bytes == base.bytes && firstNotice.availableBytes == 100)
 precondition(firstNotice.title == base.title)

@@ -45,6 +45,20 @@ struct ScheduledRuntimeCheck {
         precondition(checks.snapshot?.checkedAt == endOfWake && !checks.checking, "Repeated wake must not trigger duplicate work")
 
         var settingsOpened = 0
+        var opened = 0
+        checks.showResults = { opened += 1 }
+        for id in TaskFeedback.identifiers {
+            checks.openNotification(identifier:id, action: UNNotificationDismissActionIdentifier)
+            checks.openNotification(identifier:id, action: UNNotificationDefaultActionIdentifier)
+        }
+        precondition(opened == 2)
+        precondition(!TaskFeedback.scan(HomeScan()).warning && TaskFeedback.scan(nil).warning)
+        precondition(TaskFeedback.cleanup(nil).warning && !TaskFeedback.cleanup("ok").warning)
+        var report = HomeScan()
+        report.issuesByCategory[.caches] = ["dir":"limit"]
+        precondition(report.hasIssue(.caches) && !report.hasIssue(.largeFiles) && TaskFeedback.scan(report).warning)
+        let badge = MenuBarIcon.badged(MenuBarIcon.broom.image(), warning: false)
+        precondition(badge.isTemplate && badge.size.width == 20)
         checks.showSettings = { settingsOpened += 1 }
         checks.openNotification(identifier: "other-notification", action: UNNotificationDefaultActionIdentifier)
         checks.openNotification(identifier: ScheduledChecks.reminderID, action: UNNotificationDismissActionIdentifier)

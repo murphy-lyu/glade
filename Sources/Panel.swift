@@ -19,10 +19,13 @@ struct Panel: View {
     @ObservedObject var model: ScanModel
     @ObservedObject var preferences: GladePreferences
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var checks: ScheduledChecks
     let startsInProject: Bool
     let showPreferences: (GladePreferences.Page) -> Void
     let chooseProject: (@escaping (URL) -> Void) -> Void
+    @AppStorage(DocumentAudit.thresholdKey) private var largeMB = 100
     @SwiftUI.State private var expanded = Set<ScanCategory>()
+    @SwiftUI.State private var expandedProductIDs = Set<String>()
     @SwiftUI.State private var scanScrollRequest = false
     @SwiftUI.State private var showingCleanupHistory = false
     @SwiftUI.State private var showReviewProgress = false
@@ -87,8 +90,11 @@ struct Panel: View {
         .alert(confirmationTitle, isPresented: Binding(
             get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
         ), presenting: confirmation) { request in
-            Button(request.mixed ? L("确认处理") : (request.android == nil ? L("移除运行时") : L("卸载系统镜像")),
-                   role: .destructive) { model.confirmRemoval(request) }
+            Button(request.mixed || !request.documents.isEmpty || !request.dependencies.isEmpty ? L("确认处理") : (request.android == nil ? L("移除运行时") : L("卸载系统镜像")),
+                   role: .destructive) {
+                if request.systemItems.isEmpty { model.performCleanup(confirmed: request) }
+                else { model.confirmRemoval(request) }
+            }
             Button(L("取消"), role: .cancel) {}
         } message: { request in
             Text(confirmationMessage(request))
@@ -96,6 +102,7 @@ struct Panel: View {
     }
 
     private var confirmationTitle: String {
+        if confirmation?.dependencies.isEmpty == false || confirmation?.documents.isEmpty == false { return L("确认移走所选文件？") }
         if confirmation?.mixed == true { return L("处理所选项目？") }
         return confirmation?.android == nil ? L("移除所选模拟器运行时？") : L("卸载此 Android 系统镜像？")
     }
@@ -105,6 +112,16 @@ struct Panel: View {
         if request.trash.count > 0 {
             sections.append(L("本批 %@ 项 · %@", request.trash.count.formatted(), sizeText(request.trash.bytes)) +
                             "\n" + L("移到废纸篓，可从清理记录恢复"))
+        }
+        if !request.dependencies.isEmpty {
+            sections.append(L("重复工具链或测试文件仍可能被脚本引用。移走后如构建失败，可从清理记录恢复。") + "\n" +
+                request.dependencies.prefix(4).map { displayPath($0.url) }.joined(separator: "\n") +
+                (request.dependencies.count > 4 ? "\n…" : ""))
+        }
+        if !request.documents.isEmpty {
+            sections.append(L("这些文件可能仍被引用。请核对路径，文件大小不代表实际释放空间。") + "\n" +
+                request.documents.prefix(5).map { displayPath($0.url) }.joined(separator: "\n") +
+                (request.documents.count > 5 ? "\n…" : ""))
         }
         if let image = request.android {
             sections.append(L("卸载系统镜像") + " · " + image.title + "\n" + image.path + "\n" +
@@ -125,7 +142,11 @@ struct Panel: View {
                         scanProgressList
                     } else {
                         if let result = model.result { specialtyDisk(result) }
-                        if let report = model.report { metrics(report) }
+                        metrics(model.report)
+                        if let count = model.report?.replacedCount, count > 0 {
+                            Text(L("上次移走后，%@ 个原路径出现了新文件或目录。", count.formatted()))
+                                .font(.caption).foregroundStyle(muted).padding(.top, 6)
+                        }
                         scanList
                         if let error = model.error {
                             Text(error).font(.system(size: 12)).foregroundStyle(muted).padding(.vertical, 8)
@@ -163,20 +184,23 @@ struct Panel: View {
         .padding(.vertical, 12)
     }
 
-    private func metrics(_ report: HomeScan) -> some View {
+    private func metrics(_ report: HomeScan?) -> some View {
         let batch = model.homeSelection
-        let manual = report.artifacts.contains { $0.kind.isDownload && $0.selectable != nil && !$0.recommended }
-        let detail = batch.systemItems.isEmpty
-            ? (manual ? L("含需手动确认的文件") : L("已通过安全核对"))
-            : L("含已选系统组件")
+        let manual = report?.artifacts.contains { ($0.kind.isDownload || $0.kind.document || $0.kind.projectCopy) && $0.selectable != nil && !$0.recommended } == true
+        let detail = (report?.systemBytes ?? 0) > 0
+            ? L("含可选系统组件")
+            : (manual ? L("含需手动确认的文件") : L("已通过安全核对"))
         return HStack(spacing: 0) {
-            specialtyMetric(L("可清理总量"), sizeText(report.eligibleBytes + batch.systemBytes), report.discoveryIssues.isEmpty ? detail : L("部分扫描结果不可用"))
+            specialtyMetric(L("可清理总量"), report.map { sizeText($0.totalBytes) } ?? "—",
+                            report.map { !$0.partial ? detail : L("部分扫描结果不可用") } ?? L("扫描后显示"))
             Rectangle().fill(line).frame(width: 1, height: 43)
-            specialtyMetric(L("本批大小"), sizeText(batch.bytes), L("本批已选 %@ 项", batch.count.formatted()))
+            specialtyMetric(L("本批大小"), report == nil ? "—" : sizeText(batch.bytes),
+                            report == nil ? L("选择清理项后显示") : L("本批已选 %@ 项", batch.count.formatted()))
             Rectangle().fill(line).frame(width: 1, height: 43)
-            specialtyMetric(L("实际释放空间"), model.releasedBytes.map(sizeText) ?? "—", L("清空废纸篓后释放"))
+            specialtyMetric(L("上次移到废纸篓"), model.lastMovedBytes.map(sizeText) ?? "—", L("清空废纸篓后释放"))
         }
-        .padding(.vertical, 7)
+        .lineLimit(1).minimumScaleFactor(0.85)
+        .frame(height: 71)
         .background(surface, in: RoundedRectangle(cornerRadius: 8))
     }
 
@@ -199,6 +223,7 @@ struct Panel: View {
                 if model.report != nil && !model.specialtyReadOnly {
                     Button {
                         expanded.removeAll()
+                        expandedProductIDs.removeAll()
                         model.editScope()
                     } label: { Label(L("修改扫描范围"), systemImage: "slider.horizontal.3") }
                     .buttonStyle(.plain).disabled(model.cleanupRunning)
@@ -211,24 +236,12 @@ struct Panel: View {
                 }
             }.font(.system(size: 12)).foregroundStyle(muted).padding(.horizontal, 10).frame(height: 32)
             ForEach(ScanCategory.allCases) { category in
-                if model.report == nil || model.scope.contains(category) {
-                    rule
-                    categoryRow(category)
-                    if let report = model.report, expanded.contains(category) {
-                        categoryDetails(category, report)
-                    }
+                rule
+                categoryRow(category)
+                if let report = model.report, model.scope.contains(category),
+                   (category == .projects ? !expanded.contains(category) : expanded.contains(category)) {
+                    categoryDetails(category, report)
                 }
-            }
-            if let issues = model.report?.discoveryIssues, !issues.isEmpty {
-                DisclosureGroup(L("%@ 处未完成扫描 · 查看原因", issues.count.formatted())) {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(issues.keys.sorted(), id: \.self) { path in
-                            Text((path as NSString).abbreviatingWithTildeInPath)
-                                .textSelection(.enabled)
-                            Text(issues[path] ?? "").foregroundStyle(muted)
-                        }
-                    }.padding(.vertical, 6)
-                }.font(.caption).padding(10)
             }
             rule
         }
@@ -236,6 +249,7 @@ struct Panel: View {
 
     private func categoryRow(_ category: ScanCategory) -> some View {
         let report = model.report
+        let skipped = report != nil && !model.scope.contains(category)
         let ids = report?.ids(for: category) ?? []
         let checked = report == nil ? model.scope.contains(category) : !ids.isEmpty && ids.isSubset(of: model.selection)
         let partial = !checked && !ids.isDisjoint(with: model.selection)
@@ -248,45 +262,62 @@ struct Panel: View {
                 else if !expanded.insert(category).inserted { expanded.remove(category) }
             } label: {
                 HStack(spacing: 10) {
-                    if report != nil {
-                        Image(systemName: expanded.contains(category) ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10, weight: .semibold)).frame(width: 10)
-                    }
+                    Image(systemName: (expanded.contains(category) != (category == .projects)) ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold)).frame(width: 10)
+                        .opacity(report == nil || skipped ? 0 : 1).accessibilityHidden(true)
                     categoryIcon(category)
                     Text(category.title).font(.system(size: 14, weight: .medium))
                     Spacer()
-                    if let report {
+                    if skipped { Text(L("未扫描")) }
+                    else if let report {
+                        if report.hasIssue(category) && bytes > 0 {
+                            Image(systemName: "exclamationmark.circle").help(L("部分扫描结果不可用"))
+                        }
                         if !ids.isEmpty || bytes > 0 {
                             Text(sizeText(bytes)).monospacedDigit()
-                        } else if report.notices[category] != nil { Text(category == .gradle && report.gradleBusy ? L("缓存占用中") : L("查看原因")) }
+                        } else if report.hasIssue(category) { Text(category == .gradle && report.gradleBusy ? L("缓存占用中") : L("查看原因")) }
+                        else if category == .largeFiles && report.duplicateLargeCount > 0 && report.files(for: category).isEmpty {
+                            Text(L("已归入重复文件"))
+                        }
                         else if category == .runtimes && removable > 0 {
                             Text(L("选择移除 · %@", sizeText(removable)))
                         } else if inspected > 0 { Text(L("保留 · %@", sizeText(inspected))) }
+                        else if category == .projects && !report.projects.isEmpty { Text(L("保留")) }
                         else if !report.files(for: category).isEmpty { Text(L("保留")) }
                         else { Text(L("无可清理项")) }
                     }
-                }.frame(maxWidth: .infinity, minHeight: report == nil ? 41 : 35).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-            if report == nil || !ids.isEmpty {
+                }.lineLimit(1).minimumScaleFactor(0.85)
+                    .frame(maxWidth: .infinity, minHeight: 31).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(skipped)
+            if report == nil && category == .largeFiles {
+                Picker(L("大文件"), selection: $largeMB) {
+                    ForEach(DocumentAudit.limits, id: \.self) { value in Text("≥ \(value) MB").tag(value) }
+                }.labelsHidden().frame(width: 116).tint(primaryText)
+            }
+            if report == nil || (!skipped && !ids.isEmpty && !category.documents) {
                 checkBox(label: report != nil && category.userFolder ? L("全选%@中的可选文件", category.title) : category.title,
                          checked: checked, partial: partial, disabled: model.cleanupRunning || model.specialtyReadOnly) {
                     if report == nil { model.toggleScope(category) }
                     else { model.toggleSelection(ids) }
                 }
-            } else if category == .gradle && report?.gradleBusy == true {
+            } else if !skipped && category == .gradle && report?.gradleBusy == true {
                 Button { model.retryGradleCleanup() } label: { Image(systemName: "arrow.clockwise").frame(width: 22, height: 25) }
                     .buttonStyle(.plain).help(L("重新核对")).disabled(model.cleanupRunning)
             } else { Color.clear.frame(width: 22, height: 1) }
         }.font(.system(size: 12)).padding(.horizontal, 10)
+            .foregroundStyle(skipped ? muted : primaryText)
     }
 
     private func categoryIcon(_ category: ScanCategory) -> some View {
         let symbol: String
         switch category {
         case .builds: symbol = "hammer"
+        case .projects: symbol = "folder.badge.gearshape"
         case .gradle: symbol = "shippingbox"
         case .downloads: symbol = "arrow.down.circle"
         case .desktop: symbol = "desktopcomputer"
+        case .duplicates: symbol = "doc.on.doc"
+        case .largeFiles: symbol = "doc.text.magnifyingglass"
         case .archives: symbol = "doc.zipper"
         case .caches: symbol = "square.stack.3d.up"
         case .runtimes: symbol = "iphone"
@@ -299,20 +330,130 @@ struct Panel: View {
             .accessibilityHidden(true)
     }
 
+    private func projectProductRows(_ project: ProjectProducts) -> some View {
+        let kinds: [SpecialtyKind] = [.swiftModules, .androidIntermediate, .testDependency, .testCopy, .privateNDK]
+        let title = project.root.lastPathComponent
+        let open = expandedProductIDs.contains(project.id)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Button {
+                    if open { expandedProductIDs.remove(project.id) }
+                    else { expandedProductIDs.insert(project.id) }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: open ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold)).frame(width: 10)
+                        Text(title).font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(primaryText).lineLimit(1).truncationMode(.middle)
+                        if project.gitCheckFailed || project.incomplete {
+                            Image(systemName: "exclamationmark.circle")
+                                .accessibilityLabel(L("数据不完整"))
+                        }
+                        Spacer(minLength: 0)
+                    }.frame(minHeight: 35).contentShape(Rectangle())
+                }.buttonStyle(.plain).help(displayPath(project.root))
+                if project.products.isEmpty {
+                    Text(L("保留")).padding(.trailing, 32)
+                } else {
+                    productSelection(title, project.products).fontWeight(.semibold)
+                }
+            }
+            if open {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(kinds, id: \.rawValue) { kind in
+                        let files = project.products.filter { $0.kind == kind }
+                        if kind == .privateNDK {
+                            ForEach(files.sorted { $0.id < $1.id }) { file in
+                                projectProductToggle(kind.title + " · " + file.url.lastPathComponent, [file])
+                            }
+                        } else if !files.isEmpty {
+                            projectProductToggle(kind.title, files)
+                        }
+                    }
+                    projectRetention(project)
+                }.padding(.leading, 20).padding(.bottom, 8)
+            }
+        }.padding(.leading, 10)
+    }
+
+    private func projectRetention(_ project: ProjectProducts) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if project.gitCheckFailed {
+                Label(L("Git 核对失败，已保留无法确认归属的项目文件。"), systemImage: "exclamationmark.circle")
+                ForEach(project.failedRepositories.sorted { $0.path < $1.path }, id: \.self) { repo in
+                    Text(displayPath(repo)).textSelection(.enabled)
+                }
+            }
+            if project.incomplete { Text(L("数据不完整")) }
+            if project.devices > 0 { Text(L("镜像、设备与 NDK · 保留 %@", sizeText(project.devices))) }
+            if project.evidence > 0 { Text(L("验收与交付文件 · 保留 %@", sizeText(project.evidence))) }
+            if project.held > 0 { Text(L("在用或无法验证 · 保留 %@ 个目录", project.held.formatted())) }
+            if project.products.contains(where: { $0.kind.projectCopy }) {
+                Text(L("保留相同副本，原路径如需使用可从清理记录恢复。"))
+            }
+        }.font(.system(size: 11)).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
+    }
+
+    private func projectProductToggle(_ title: String, _ files: [SpecialtyArtifact]) -> some View {
+        HStack(spacing: 10) {
+            Text(title).foregroundStyle(primaryText).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+            productSelection(title, files)
+        }.help(files.prefix(8).map { displayPath($0.url) }.joined(separator: "\n"))
+    }
+
+    private func productSelection(_ title: String, _ files: [SpecialtyArtifact]) -> some View {
+        let ids = Set(files.map(\.id))
+        let checked = ids.isSubset(of: model.selection)
+        return HStack(spacing: 10) {
+            Text(sizeText(files.reduce(0) { $0 + $1.bytes })).monospacedDigit().fixedSize()
+            checkBox(label: title, checked: checked,
+                     partial: !checked && !ids.isDisjoint(with: model.selection),
+                     disabled: model.cleanupRunning || model.specialtyReadOnly) {
+                model.toggleSelection(ids)
+            }
+        }
+    }
+
     private func categoryDetails(_ category: ScanCategory, _ report: HomeScan) -> some View {
         let plans = report.plans(for: category)
         let rows = report.files(for: category)
         let items = (model.developmentItems ?? []).filter { $0.kind == category.developmentKind && $0.emptyResult != true }
         return VStack(alignment: .leading, spacing: 6) {
+            if category == .projects && !report.projects.isEmpty {
+                LazyVStack(spacing: 0) {
+                    ForEach(report.projects) { project in
+                        if project.id != report.projects.first?.id { rule.padding(.leading, 30) }
+                        projectProductRows(project)
+                    }
+                }
+                .padding(.trailing, 10)
+                .background(surface, in: RoundedRectangle(cornerRadius: 8))
+                .padding(.leading, 20).padding(.trailing, -10)
+            }
+            if let issues = report.issuesByCategory[category], !issues.isEmpty {
+                DisclosureGroup(L("%@ 处未完成扫描 · 查看原因", issues.count.formatted())) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(issues.keys.sorted(), id: \.self) { path in
+                            Text((path as NSString).abbreviatingWithTildeInPath)
+                                .textSelection(.enabled)
+                            Text(issues[path] ?? "").foregroundStyle(muted)
+                        }
+                    }.padding(.vertical, 6)
+                }.font(.caption).padding(10)
+            }
             if let notice = report.notices[category] { Text(notice) }
-            if plans.isEmpty && rows.isEmpty && items.isEmpty && report.notices[category] == nil {
+            if category == .largeFiles, report.duplicateLargeCount > 0 {
+                Text(L("另有 %@ 个大文件副本已归入「重复文件」", report.duplicateLargeCount.formatted()))
+            }
+            if (category != .projects || report.projects.isEmpty) && plans.isEmpty && rows.isEmpty && items.isEmpty && !report.hasIssue(category) && !(category == .largeFiles && report.duplicateLargeCount > 0) {
                 Text(L("未发现条目")).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
             }
             ForEach(plans) { plan in
                 HStack {
                     Text(displayPath(plan.source)).lineLimit(1).truncationMode(.middle).help(plan.source.path)
                     Spacer()
-                    if plan.eligibleCount > plan.entries.count {
+                    if plan.entries.count > 128 {
                         Text(L("共 %@ 项，分批处理", plan.eligibleCount.formatted()))
                     }
                     if plans.count > 1 {
@@ -323,7 +464,12 @@ struct Panel: View {
                 }
                 cleanupDetails(plan)
             }
-            if category.userFolder {
+            if category.documents && !rows.isEmpty {
+                Text(category == .duplicates ? L("仅列出内容完全相同的副本，至少保留一份。") : L("仅按大小列出，请确认无需保留"))
+                LazyVStack(spacing: 0) {
+                    ForEach(rows) { row in specialtyRow([row]) }
+                }
+            } else if category.userFolder {
                 ForEach([L("推荐清理"), L("可选清理"), L("建议保留")], id: \.self) { label in
                     let group = rows.filter { row in
                         label == (row.artifact == nil ? L("建议保留") : row.recommended ? L("推荐清理") : L("可选清理"))
@@ -341,7 +487,7 @@ struct Panel: View {
                     }
                 }
             } else {
-                ForEach(rows) { row in specialtyRow([row]) }
+                ForEach(category == .projects ? [] : rows) { row in specialtyRow([row]) }
             }
             ForEach(items.filter { item in !plans.contains { $0.source.path == item.path } }) { developmentCleanupRow($0) }
         }.font(.system(size: 12)).foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading)
@@ -359,7 +505,7 @@ struct Panel: View {
             guard first.url.path.hasPrefix(prefix) else { return nil }
             return first.url.path.dropFirst(prefix.count).split(separator: "/").first.map(String.init)
         }.first
-        let title = first.kind.isDownload ? first.url.lastPathComponent : (project.map { $0 + " · " + first.kind.title } ?? first.kind.title)
+        let title = first.kind.isDownload || first.kind.document ? first.url.lastPathComponent : (project.map { $0 + " · " + first.kind.title } ?? first.kind.title)
         return VStack(spacing: 0) {
             rule
             HStack(spacing: 10) {
@@ -436,9 +582,12 @@ struct Panel: View {
                 if reduceMotion { Image(systemName: "hourglass") }
                 else { ProgressView().controlSize(.small).tint(accent) }
             } else if complete {
-                if state.snapshot.notices[category] != nil {
-                    Text(category == .gradle && state.snapshot.gradleBusy ? L("缓存占用中") : L("需核对"))
-                } else if bytes > 0 { Text(sizeText(bytes)) }
+                if bytes > 0 { Text(sizeText(bytes)) }
+                else if state.snapshot.hasIssue(category) {
+                    Text(category == .gradle && state.snapshot.gradleBusy ? L("缓存占用中") : L("部分跳过"))
+                } else if category == .largeFiles && state.snapshot.duplicateLargeCount > 0 && state.snapshot.files(for: category).isEmpty {
+                    Text(L("已归入重复文件"))
+                }
                 else if held > 0 { Text(L("占用 %@", sizeText(held))) }
                 else if !state.snapshot.files(for: category).isEmpty { Text(L("保留")) }
                 else { Text(L("无可清理项")) }
@@ -543,9 +692,53 @@ struct Panel: View {
     }
 
     private var projectList: some View {
-        let projects = model.suggestedProjects ?? []
+        let snapshot = checks.snapshot
+        let growth = snapshot?.growth ?? []
+        let byPath = Dictionary(uniqueKeysWithValues: growth.map { ($0.id, $0) })
+        let ranks = Dictionary(uniqueKeysWithValues: growth.enumerated().map { ($0.element.id, $0.offset) })
+        let projects = (model.suggestedProjects ?? []).sorted {
+            (ranks[$0.root.path] ?? Int.max) < (ranks[$1.root.path] ?? Int.max)
+        }
         let rows = showingAllProjects ? projects[...] : projects.prefix(8)
         return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Group {
+                    if let snapshot {
+                        let current = projectCheckDate(snapshot.checkedAt)
+                        Text(snapshot.previousCheckedAt.map { L("对照 %@ 至 %@", projectCheckDate($0), current) }
+                             ?? L("检查时间 %@", current))
+                    } else {
+                        Text(L("首次检查会建立基线，下次检查后可比较占用变化。"))
+                    }
+                }.foregroundStyle(muted).font(.system(size: 11.5))
+                Spacer(minLength: 0)
+                if checks.checking { ProgressView().controlSize(.small).accessibilityLabel(L("正在检查项目占用…")) }
+                compactAction(L("现在检查"), icon: "arrow.clockwise",
+                              enabled: !checks.checking && !model.cleanupRunning, height: 26) {
+                    checks.checkNow()
+                }
+            }.padding(.bottom, 6)
+            if let suggestion = checks.suggestion {
+                Text(suggestion.title).fontWeight(.semibold)
+                Text(L("启动盘可用 %@，本批可移到废纸篓 %@。", sizeText(suggestion.availableBytes), sizeText(suggestion.bytes)))
+                    .textSelection(.enabled)
+            }
+            if let error = checks.error {
+                Text(error).font(.caption).foregroundStyle(muted).padding(.bottom, 5)
+            }
+            if snapshot?.limited == true {
+                Text(L("本次仅检查已发现项目中的一部分。")).font(.caption).foregroundStyle(muted).padding(.bottom, 5)
+            }
+            if !projects.isEmpty {
+                HStack(spacing: 9) {
+                    Text(L("项目"))
+                    Spacer()
+                    Text(L("占用"))
+                    Text(L("较上次变化")).frame(width: 100, alignment: .trailing)
+                    Color.clear.frame(width: 10, height: 1)
+                }.font(.system(size: 11, weight: .medium)).foregroundStyle(muted)
+                    .padding(.horizontal, 7).frame(height: 25).background(surface, in: RoundedRectangle(cornerRadius: 5))
+            }
             if projects.isEmpty && model.discoveringProjects {
                 Text(L("正在查找项目…")).font(.system(size: 12)).foregroundStyle(muted).padding(.vertical, 8)
             } else if projects.isEmpty {
@@ -559,12 +752,18 @@ struct Panel: View {
                         Image(systemName: "folder").frame(width: 16).foregroundStyle(muted)
                         Text(project.root.lastPathComponent).lineLimit(1)
                         Spacer()
-                        if let summary = model.suggestedProjectSizes[project.root.standardizedFileURL.path] {
-                            Text((summary.partial ? "≥ " : "") + sizeText(summary.bytes))
-                                .monospacedDigit().foregroundStyle(muted)
-                                .help(summary.partial ? L("快速盘点的下限。点击查看项目明细。") : L("已分配空间"))
-                        }
-                        Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(muted)
+                        let path = project.root.standardizedFileURL.path
+                        let item = byPath[path]
+                        let summary = model.suggestedProjectSizes[path]
+                        let bytes = item?.bytes ?? summary?.bytes
+                        let partial = item?.partial ?? summary?.partial ?? false
+                        Text(bytes.map { (partial ? "≥ " : "") + sizeText($0) } ?? "—")
+                            .monospacedDigit().foregroundStyle(muted).fixedSize()
+                            .help(partial ? L("快速盘点的下限。点击查看项目明细。") : L("已分配空间"))
+                        Text(growthTitle(item)).monospacedDigit()
+                            .foregroundStyle(item?.change == nil ? muted : primaryText)
+                            .lineLimit(1).minimumScaleFactor(0.8).frame(width: 100, alignment: .trailing)
+                        Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(muted).frame(width: 10)
                     }.font(.system(size: 12)).padding(.horizontal, 7).padding(.vertical, 8)
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain)
@@ -576,6 +775,14 @@ struct Panel: View {
             }
             projectListAction(L("浏览其他目录…"), icon: "folder.badge.plus") { chooseProject(startProject) }
         }
+    }
+
+    private func growthTitle(_ item: ScheduledProjectGrowth?) -> String {
+        guard let item else { return L("暂无对照") }
+        if item.partial { return L("数据不完整") }
+        guard let change = item.change else { return L("暂无对照") }
+        if change == 0 { return L("无变化") }
+        return (change > 0 ? "+" : "−") + sizeText(Int64(clamping: change.magnitude))
     }
 
     private var projectDetail: some View {
@@ -726,7 +933,7 @@ struct Panel: View {
                 Text(L("项目盘点为只读")).font(.system(size: 11)).foregroundStyle(muted)
             }
             if let change = report.change, let previousAt = report.previousAt {
-                Text(L("自 %@ · %@", previousAt.formatted(date: .abbreviated, time: .shortened),
+                Text(L("自 %@ · %@", projectCheckDate(previousAt),
                        change == 0 ? L("无变化") : (change > 0 ? "+" : "−") + sizeText(abs(change))))
                     .monospacedDigit()
                 ForEach(report.growingFolders.prefix(3)) { item in
@@ -1029,15 +1236,12 @@ struct Panel: View {
             .buttonStyle(.plain)
             .accessibilityValue(expanded ? L("已展开") : L("已收起"))
             if expanded {
-                VStack(alignment: .leading, spacing: 6) {
+                LazyVStack(alignment: .leading, spacing: 6) {
                     Text(displayPath(plan.source))
                         .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
                     Text(L("可从清理记录恢复。清空废纸篓后才会释放空间。"))
                     if plan.isXcode {
                         Text(L("请先退出 Xcode 并结束命令行构建。下次构建会重新生成这些文件。"))
-                    }
-                    if plan.eligibleCount > plan.entries.count {
-                        Text(L("本批为 %@ 个符合条件的文件中占用最大的 %@ 个。", plan.eligibleCount.formatted(), String(plan.entries.count)))
                     }
                     ForEach(plan.entries) { entry in
                         HStack {
@@ -1105,7 +1309,20 @@ struct Panel: View {
                     if let message = model.cleanupHistoryMessage {
                         Text(message).foregroundStyle(muted).textSelection(.enabled)
                     }
-                    if model.cleanupReceipts.isEmpty && model.androidReceipts.isEmpty && model.specialtyReceipts.isEmpty && !model.cleanupHistoryRunning && model.cleanupHistoryMessage == nil {
+                    ForEach(model.issueReports, id: \.date) { report in
+                        DisclosureGroup(report.date.formatted() + " · " + report.summary) {
+                            ForEach(report.issues.indices, id: \.self) { index in
+                                let issue = report.issues[index]
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text((issue.path as NSString).abbreviatingWithTildeInPath)
+                                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                    Text((issue.failed ? L("失败") : L("跳过")) + " · " + sizeText(issue.bytes) + " · " + issue.reason)
+                                        .foregroundStyle(muted)
+                                }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 3)
+                            }
+                        }
+                    }
+                    if model.issueReports.isEmpty && model.cleanupReceipts.isEmpty && model.androidReceipts.isEmpty && model.specialtyReceipts.isEmpty && !model.cleanupHistoryRunning && model.cleanupHistoryMessage == nil {
                         Text(L("暂无清理记录。")).foregroundStyle(muted)
                     }
                     if restorableReceipts.count > 1 && activeReceipt == nil {
@@ -1114,7 +1331,7 @@ struct Panel: View {
                     ForEach(model.specialtyReceipts) { receipt in
                         VStack(alignment: .leading, spacing: 6) {
                             Text(Set(receipt.batch.artifacts.map { $0.kind.title }).sorted().joined(separator: " · ")).fontWeight(.semibold)
-                            Text(receipt.batch.date, format: .dateTime.month().day().hour().minute())
+                            Text(projectCheckDate(receipt.batch.date))
                             if receipt.restored > 0 {
                                 Text(L("已恢复 %@ 项", receipt.restored.formatted()))
                             }
@@ -1168,7 +1385,7 @@ struct Panel: View {
 
     private func cleanupReceiptRow(_ receipt: CleanupReceipt) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(receipt.plan.created, format: .dateTime.month().day().hour().minute())
+            Text(projectCheckDate(receipt.plan.created))
                 .fontWeight(.semibold)
             if receipt.restored > 0 {
                 Text(L("已恢复 %@ 项", String(describing: receipt.restored)))
@@ -1247,6 +1464,35 @@ struct Panel: View {
         return model.offersRescan ? .rescan : .scan
     }
 
+    private struct CleanupIndicator: View {
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var rotating = false
+
+        var body: some View {
+            Group {
+                if reduceMotion {
+                    Image(systemName: "hourglass")
+                } else {
+                    ZStack {
+                        Circle().stroke(lineWidth: 2).opacity(0.24)
+                        Circle().trim(from: 0, to: 0.31)
+                            .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .rotationEffect(.degrees(rotating ? 360 : 0))
+                            .animation(.linear(duration: 0.9).repeatForever(autoreverses: false), value: rotating)
+                    }
+                    .onAppear { rotating = true }
+                    .onDisappear { rotating = false }
+                }
+            }.frame(width: 15, height: 15).accessibilityHidden(true)
+        }
+    }
+
+    private struct FooterButtonStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.opacity(configuration.isPressed ? 0.8 : 1)
+        }
+    }
+
     private var footerAction: some View {
         let action = currentFooterAction
         let reviewing = action == .review
@@ -1270,6 +1516,7 @@ struct Panel: View {
             switch action {
             case .scan, .rescan:
                 expanded.removeAll()
+                expandedProductIDs.removeAll()
                 scanScrollRequest.toggle()
                 model.scan()
             case .cancelScan:
@@ -1277,7 +1524,8 @@ struct Panel: View {
             case .retryGradle:
                 model.retryGradleCleanup()
             case .trash:
-                model.performCleanup()
+                if !model.homeSelection.needsConfirmation { model.performCleanup() }
+                else { confirmation = model.homeSelection }
             case .runtime, .android, .mixed:
                 confirmation = model.homeSelection
             case .review, .move, .history:
@@ -1286,12 +1534,17 @@ struct Panel: View {
         } label: {
             HStack(spacing: 9) {
                 Text(label.title).lineLimit(1).minimumScaleFactor(0.8)
-                Image(systemName: label.icon).font(.system(size: 14, weight: .semibold))
-                    .accessibilityHidden(true)
+                if action == .move {
+                    CleanupIndicator()
+                } else {
+                    Image(systemName: label.icon).font(.system(size: 14, weight: .semibold))
+                        .accessibilityHidden(true)
+                }
             }.font(.system(size: 16, weight: .semibold)).foregroundStyle(accentInk)
                 .frame(width: 205, height: 38)
                 .background(accent, in: RoundedRectangle(cornerRadius: 8))
-        }.buttonStyle(.plain).disabled(!available).opacity(available || reviewing ? 1 : 0.47)
+        }.buttonStyle(FooterButtonStyle()).disabled(!available)
+            .opacity(available || reviewing || action == .move ? 1 : 0.47)
             .accessibilityLabel(reviewing ? action.label.title : label.title)
             .accessibilityIdentifier("disk-primary-action")
             .task(id: reviewing) {
@@ -1311,8 +1564,8 @@ struct Panel: View {
         guard let report = model.report else { return L("已选 %@ 类", model.scope.count.formatted()) }
         if !report.discoveryIssues.isEmpty { return L("部分扫描结果不可用") }
         if report.gradleBusy { return L("缓存占用中") }
-        if !report.notices.isEmpty { return L("部分项目未通过核对，请展开查看") }
-        return report.eligibleBytes > 0 ? L("未选择要清理的文件") : L("无可清理项")
+        if report.partial { return L("部分项目未通过核对，请展开查看") }
+        return report.totalBytes > 0 ? L("未选择要清理的文件") : L("无可清理项")
     }
 
     private var footerSummary: some View {
@@ -1321,13 +1574,17 @@ struct Panel: View {
             Image(systemName: "cylinder").font(.system(size: 24)).foregroundStyle(muted)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                if model.cleanupMoving {
-                    Text(L("清理中…"))
-                } else if selected.mixed {
+                if model.cleanupMoving || selected.mixed {
                     Text(L("本批 %@ 项 · %@", selected.count.formatted(), sizeText(selected.bytes)))
                         .font(.system(size: 16, weight: .semibold)).monospacedDigit()
-                    Text(selected.runtimes.isEmpty ? L("含已选系统组件") : L("保留设备数据 · 需重新下载才能使用"))
-                        .font(.system(size: 11)).foregroundStyle(muted)
+                    if model.canStop {
+                        Button(L("处理完当前批次后停止")) { model.stopAfterBatch() }.font(.system(size: 11))
+                    } else if model.stopping {
+                        Text(L("正在停止…")).font(.system(size: 11))
+                    } else if selected.mixed {
+                        Text(selected.runtimes.isEmpty ? L("含已选系统组件") : L("保留设备数据 · 需重新下载才能使用"))
+                            .font(.system(size: 11)).foregroundStyle(muted)
+                    }
                 } else if !selected.runtimes.isEmpty {
                     Text(L("已选 %@ 个运行时 · %@", selected.runtimes.count.formatted(),
                            sizeText(selected.bytes)))
@@ -1341,15 +1598,21 @@ struct Panel: View {
                         .font(.system(size: 16, weight: .semibold)).monospacedDigit()
                     Text(L("移到废纸篓，可从清理记录恢复")).font(.system(size: 11)).foregroundStyle(muted)
                 } else if let message = model.cleanupMessage {
-                    Text(message).font(.system(size: 13, weight: .medium))
+                    if model.incompleteMove {
+                        Button(action: openCleanupHistory) {
+                            Label(L("清理未全部完成") + " · " + L("查看原因"), systemImage: "exclamationmark.circle")
+                                .font(.system(size: 13, weight: .semibold))
+                        }.buttonStyle(.plain)
+                    }
+                    Text(message).font(.system(size: model.incompleteMove ? 11 : 13, weight: .medium))
                         .lineLimit(2).help(message)
-                    if let released = model.releasedBytes {
-                        Text(L("实际释放空间") + " " + sizeText(released) + " · " + L("清空废纸篓后释放"))
+                    if !model.incompleteMove, let change = model.freeSpaceChange {
+                        Text(L("磁盘可用空间变化") + " " + (change < 0 ? "−" : "+") + sizeText(abs(change)))
                             .font(.system(size: 11)).foregroundStyle(muted)
                     }
                 } else if model.running {
                     Text(L("已发现可清理空间")).font(.system(size: 11)).foregroundStyle(muted)
-                    Text(sizeText(model.scanProgress.snapshot.eligibleBytes))
+                    Text(sizeText(model.scanProgress.snapshot.totalBytes))
                         .font(.system(size: 16, weight: .semibold)).monospacedDigit()
                 } else if currentFooterAction == .review && showReviewProgress {
                     HStack(spacing: 6) {
