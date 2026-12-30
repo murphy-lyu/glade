@@ -89,7 +89,10 @@ enum EntryPoint {
             .map { String($0.dropFirst("--debug-display=".count)) }
         let debugProject = arguments.first { $0.hasPrefix("--debug-project=") }
             .map { URL(fileURLWithPath: String($0.dropFirst("--debug-project=".count)), isDirectory: true) }
+        let reviewPaths = arguments.filter { $0.hasPrefix("--specialty-review=") }
+            .map { URL(fileURLWithPath: String($0.dropFirst("--specialty-review=".count))) }
         let controller = MenuBarController(debugDisplay: debugDisplay, debugProject: debugProject,
+                                           specialtyReviewPaths: debugDisplay == nil ? [] : reviewPaths,
                                            debugPopover: arguments.contains("--debug-popover"))
         app.setActivationPolicy(controller.preferences.dockVisible ? .regular : .accessory)
         app.delegate = controller
@@ -122,7 +125,7 @@ private struct ProjectUsageLevel: Encodable {
 
 @MainActor
 final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
-    private let model = ScanModel()
+    private let model: ScanModel
     private let scheduledChecks: ScheduledChecks
     let preferences: GladePreferences
     private let popover = NSPopover()
@@ -135,7 +138,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
     private let debugProject: URL?
     private let debugPopover: Bool
 
-    init(debugDisplay: String?, debugProject: URL?, debugPopover: Bool) {
+    init(debugDisplay: String?, debugProject: URL?, specialtyReviewPaths: [URL], debugPopover: Bool) {
+        model = ScanModel(specialtyReviewPaths: specialtyReviewPaths)
         let scheduledChecks = ScheduledChecks()
         self.scheduledChecks = scheduledChecks
         preferences = GladePreferences(scheduledChecks: scheduledChecks)
@@ -169,7 +173,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
             return !model.running && !model.projectRunning && !model.developmentLoading && !model.cleanupRunning
         }
         scheduledChecks.showSettings = { [weak self] in self?.openPreferences(.scheduled) }
-        scheduledChecks.start()
+        if !model.specialtyReadOnly { scheduledChecks.start() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { self.showPanel() }
     }
 
@@ -364,6 +368,15 @@ final class ScanModel: ObservableObject {
     var cleanupHistoryRunning: Bool { cleanupActivity == .history || cleanupActivity == .restore }
     var cleanupMoving: Bool { cleanupActivity == .move }
     var cleanupWriting: Bool { cleanupMoving || cleanupActivity == .restore }
+    @Published private(set) var specialtyCandidates: [SpecialtyCandidate] = []
+    @Published private(set) var specialtyReceipts: [SpecialtyReceipt] = []
+    @Published private(set) var specialtySelection = Set<String>()
+    @Published private(set) var specialtyLoading = false
+    let specialtyReviewPaths: [URL]
+    var specialtyReadOnly: Bool { !specialtyReviewPaths.isEmpty }
+    @Published private(set) var specialtyChecked = false
+    @Published private(set) var specialtyPartial = false
+
     private let cleanup: CleanupStorage
     private let inventory: @Sendable () throws -> ScanResult
     private var task: Task<Void, Never>?
@@ -379,11 +392,12 @@ final class ScanModel: ObservableObject {
     private var projectRequest: UUID?
     private let projectSpaceKey = "projectSpaceBaselinesV1"
 
-    init(cleanup: CleanupStorage = .personal, inventory: @escaping @Sendable () throws -> ScanResult = {
+    init(cleanup: CleanupStorage = .personal, specialtyReviewPaths: [URL] = [], inventory: @escaping @Sendable () throws -> ScanResult = {
         try Scanner.run(gradleHome: configuredHome("GRADLE_USER_HOME"), codexHome: configuredHome("CODEX_HOME"))
     }) {
         self.cleanup = cleanup
         self.inventory = inventory
+        self.specialtyReviewPaths = specialtyReviewPaths
     }
 
     struct ProjectSummary {
@@ -463,7 +477,7 @@ final class ScanModel: ObservableObject {
     }
 
     func prepareAndroidRecovery(_ item: DevelopmentCleanupItem) {
-        guard androidRecoveryTask == nil, !developmentLoading, !cleanupRunning, !running, item.canPreview,
+        guard !specialtyReadOnly, androidRecoveryTask == nil, !developmentLoading, !cleanupRunning, !running, item.canPreview,
               let package = item.androidPackage, let source = item.androidRecoverySource else { return }
         androidRecovery?.discard()
         androidRecovery = nil
@@ -517,7 +531,7 @@ final class ScanModel: ObservableObject {
     }
 
     func removeAndroidImage(_ item: DevelopmentCleanupItem) {
-        guard !cleanupRunning, !running, !developmentLoading,
+        guard !specialtyReadOnly, !cleanupRunning, !running, !developmentLoading,
               androidRecoveryItem == item.id, let recovery = androidRecovery else { return }
         cleanupPlan = nil
         runCleanup(activity: .move, refreshInventory: true) { _ in
@@ -544,7 +558,7 @@ final class ScanModel: ObservableObject {
     }
 
     func restoreAndroidImage(_ receipt: AndroidImageRemoval.Receipt) {
-        guard !cleanupRunning, !running else { return }
+        guard !specialtyReadOnly, !cleanupRunning, !running else { return }
         cleanupPlan = nil
         runCleanup(activity: .restore, refreshInventory: true) { _ in
             let result = Result { try AndroidImageRemoval.restore(receipt) }
@@ -674,7 +688,7 @@ final class ScanModel: ObservableObject {
     }
 
     func performCleanup() {
-        guard !running, !cleanupRunning, let plan = cleanupPlan, hasExecutableSelection else { return }
+        guard !specialtyReadOnly, !running, !cleanupRunning, let plan = cleanupPlan, hasExecutableSelection else { return }
         cleanupPlan = nil
         runCleanup(activity: .move, refreshInventory: true) { storage in
             let outcome = try storage.execute(plan)
@@ -706,18 +720,117 @@ final class ScanModel: ObservableObject {
         }
     }
 
+
+    func inspectSpecialty() {
+        guard !specialtyLoading, !cleanupWriting else { return }
+        specialtySelection.removeAll()
+        specialtyCandidates.removeAll()
+        cleanupMessage = nil
+        specialtyLoading = true
+        let project = projectRoot
+        let reviewPaths = specialtyReviewPaths
+        let store = cleanup.specialtyStore
+        Task {
+            let worker = Task.detached(priority: .utility) {
+                let discovery = reviewPaths.isEmpty ? SpecialtyInspection.discover(project: project)
+                    : SpecialtyInspection.Discovery(paths: SpecialtyInspection.expand(reviewPaths), partial: false)
+                return (discovery, reviewPaths.isEmpty ? try? store.specialtyReceipts() : nil)
+            }
+            let (discovery, receipts) = await worker.value
+            if let receipts { specialtyReceipts = receipts }
+            var rows: [SpecialtyCandidate] = []
+            await withTaskGroup(of: SpecialtyCandidate?.self) { group in
+                var paths = discovery.paths.makeIterator()
+                func enqueue() {
+                    guard let url = paths.next() else { return }
+                    group.addTask(priority: .utility) {
+                        await SpecialtyInspection.candidate(at: url, readOnly: !reviewPaths.isEmpty)
+                    }
+                }
+                for _ in 0..<2 { enqueue() }
+                for await row in group {
+                    if let row {
+                        rows.append(row)
+                        specialtyCandidates = rows
+                    }
+                    enqueue()
+                }
+            }
+            specialtyCandidates = rows
+            specialtySelection.removeAll()
+            specialtyPartial = discovery.partial
+            specialtyChecked = true
+            specialtyLoading = false
+        }
+    }
+
+    var specialtyBatch: [SpecialtyArtifact] {
+        specialtyCandidates.compactMap { specialtySelection.contains($0.id) ? $0.artifact : nil }
+    }
+
+    func toggleSpecialty(_ rows: [SpecialtyCandidate]) {
+        guard !specialtyReadOnly, !specialtyLoading, !cleanupRunning,
+              !rows.isEmpty, rows.allSatisfy({ $0.artifact != nil }) else { return }
+        let ids = Set(rows.map(\.id))
+        if ids.isSubset(of: specialtySelection) { specialtySelection.subtract(ids) }
+        else { specialtySelection.formUnion(ids) }
+    }
+
+    func performSpecialtyCleanup() {
+        let batch = specialtyBatch
+        guard !specialtyReadOnly, !running, !cleanupRunning, !specialtyLoading, !batch.isEmpty else { return }
+        specialtySelection.removeAll()
+        runCleanup(activity: .move) { storage in
+            let store = storage.specialtyStore
+            let outcome = Result { try store.moveSpecialty(batch) }
+            return (outcome, try? store.specialtyReceipts())
+        } finished: { outcome, receipts in
+            if let receipts { self.specialtyReceipts = receipts }
+            switch outcome {
+            case .success:
+                self.cleanupMessage = L("已移到废纸篓 %@ 项。", batch.count.formatted())
+            case let .failure(error): self.cleanupMessage = error.localizedDescription
+            }
+            self.specialtyCandidates.removeAll { row in batch.contains { $0.id == row.id } }
+            if let current = self.result { self.result = Scanner.refreshCapacity(current) }
+        }
+    }
+
+    func restoreSpecialty(_ receipt: SpecialtyReceipt) {
+        guard !specialtyReadOnly, !running, !cleanupRunning else { return }
+        runCleanup(activity: .restore) { storage in
+            let store = storage.specialtyStore
+            let outcome = Result { try store.restoreSpecialty(receipt.id) }
+            return (outcome, try? store.specialtyReceipts())
+        } finished: { outcome, receipts in
+            if let receipts { self.specialtyReceipts = receipts }
+            switch outcome {
+            case let .success(restored):
+                self.cleanupMessage = restored == receipt.remaining ? L("已恢复 %@ 项。", restored.formatted())
+                    : L("已恢复 %@ 项；原路径有冲突或已变化的项目保留在原批次。", restored.formatted())
+            case let .failure(error): self.cleanupMessage = error.localizedDescription
+            }
+            if let current = self.result { self.result = Scanner.refreshCapacity(current) }
+        }
+    }
+
     func loadCleanupReceipts() {
         guard !cleanupRunning else { return }
         runCleanup(activity: .history) { storage in
-            (Result { try storage.history() }, AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()))
-        } finished: { legacy, android in
+            (Result { try storage.history() }, AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()),
+             Result { try storage.specialtyStore.specialtyReceipts() })
+        } finished: { legacy, android, specialty in
             self.updateCleanupReceipts(legacy)
             self.androidReceipts = android
+            switch specialty {
+            case let .success(receipts): self.specialtyReceipts = receipts
+            case let .failure(error): self.cleanupHistoryMessage = error.localizedDescription
+            }
         }
     }
 
     func restoreCleanup(_ receipt: CleanupReceipt) {
-        guard !running, !cleanupRunning else { return }
+        guard !specialtyReadOnly, !running, !cleanupRunning else { return }
         cleanupPlan = nil
         cleanupHistoryMessage = nil
         runCleanup(activity: .restore, refreshInventory: true) { storage in
@@ -787,7 +900,8 @@ final class ScanModel: ObservableObject {
                 let scanned = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 try Task.checkCancellation()
                 result = scanned
-                if !preservingCleanupMessages,
+                if !preservingCleanupMessages && specialtyChecked { inspectSpecialty() }
+                if !preservingCleanupMessages, !specialtyReadOnly,
                    let candidate = scanned.tools.lazy.flatMap(\.candidates).first(where: isCleanupSource) {
                     running = false
                     toggleCleanupSelection(candidate)

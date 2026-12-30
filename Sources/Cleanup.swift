@@ -1,4 +1,5 @@
 import Darwin
+import CryptoKit
 import Foundation
 import zlib
 
@@ -797,5 +798,282 @@ struct CleanupStorage {
     private func failure(_ action: String) -> CleanupError {
         let code = errno
         return CleanupError(L("%@失败（%@）。", String(describing: action), String(describing: String(cString: strerror(code)))))
+    }
+}
+
+// Specialty batches use the same private journal and same-volume Trash protocol
+// as Gradle cleanup, but keep whole downloads and compiler cache trees intact.
+extension CleanupStorage {
+    var specialtyStore: Self {
+        Self(source: source, trash: trash,
+             journal: journal.deletingLastPathComponent().appendingPathComponent("Specialty", isDirectory: true),
+             usesSystemTrash: usesSystemTrash)
+    }
+
+    func specialtySnapshot(_ url: URL, kind: SpecialtyKind) throws -> SpecialtyArtifact {
+        let parentURL = url.deletingLastPathComponent()
+        let parent = try openDirectory(parentURL)
+        defer { close(parent) }
+        let parentIdentity = CleanupIdentity(try directoryInfo(parent, privateDirectory: false))
+        let format = kind == .xcodeCache ? url.lastPathComponent : ""
+        let (identity, signature, bytes) = try specialtySignature(parent, name: url.lastPathComponent,
+                                                                  format: format, device: parentIdentity.device)
+        guard currentPath(parent, at: parentURL) else { throw specialtyChanged() }
+        return .init(url: url, kind: kind, identity: identity, parent: parentIdentity, fingerprint: signature, bytes: bytes)
+    }
+
+    func moveSpecialty(_ artifacts: [SpecialtyArtifact],
+                       busy: (SpecialtyArtifact) throws -> Bool = SpecialtyInspection.inUse) throws -> UUID {
+        guard (1...24).contains(artifacts.count), Set(artifacts.map(\.id)).count == artifacts.count,
+              !artifacts.contains(where: { item in artifacts.contains { $0.id.hasPrefix(item.id + "/") } }) else {
+            throw specialtyChanged()
+        }
+        for artifact in artifacts {
+            guard try !busy(artifact), try sameSpecialtySource(artifact) else { throw specialtyChanged() }
+        }
+
+        let directory = try openJournal()
+        defer { close(directory) }
+        try lockSpecialty(directory)
+        let device = try directoryInfo(directory, privateDirectory: true).st_dev
+        guard artifacts.allSatisfy({ $0.identity.device == device }) else {
+            throw CleanupError(L("仅支持同一磁盘上的专项清理。"))
+        }
+        let id = UUID()
+        let name = "Glade-Specialty-" + id.uuidString
+        let stage = try createPrivateDirectory(name, under: directory)
+        defer { close(stage) }
+        let batch = SpecialtyBatch(id: id, date: .now, artifacts: artifacts,
+                                   staging: CleanupIdentity(try directoryInfo(stage, privateDirectory: true)))
+        try writeJournal(batch, name: id.uuidString + ".json", in: directory)
+
+        for (index, artifact) in artifacts.enumerated() {
+            let parentURL = artifact.url.deletingLastPathComponent()
+            let parent = try openDirectory(parentURL)
+            defer { close(parent) }
+            let leaf = artifact.url.lastPathComponent
+            let target = String(index)
+            guard try !busy(artifact),
+                  artifact.parent.sameObject(as: CleanupIdentity(try directoryInfo(parent, privateDirectory: false))),
+                  currentPath(parent, at: parentURL),
+                  currentObject(stage, under: directory, name: name),
+                  try specialtyMatches(artifact, in: parent, name: leaf, moved: false),
+                  move(leaf, from: parent, to: stage, as: target) else { throw specialtyChanged() }
+            guard (try? specialtyMatches(artifact, in: stage, name: target, moved: true)) == true else {
+                _ = move(target, from: stage, to: parent, as: leaf)
+                throw specialtyChanged()
+            }
+            guard fsync(parent) == 0, fsync(stage) == 0 else { throw failure(L("保存专项清理批次")) }
+        }
+
+        // The journal also points to the staging directory, so an interrupted or
+        // partially moved batch is recoverable even without a Trash result record.
+        try writeJournal(name, name: id.uuidString + ".trash", in: directory)
+        let trashName = try sendToTrash(name, journalDirectory: directory)
+        if trashName != name {
+            try writeJournal(trashName, name: id.uuidString + ".trash", in: directory, replacing: true)
+        }
+        return id
+    }
+
+    func specialtyReceipts() throws -> [SpecialtyReceipt] {
+        var info = stat()
+        if lstat(journal.path, &info) != 0 && errno == ENOENT { return [] }
+        let directory = try openDirectory(journal)
+        defer { close(directory) }
+        _ = try directoryInfo(directory, privateDirectory: true)
+        return try names(in: directory).compactMap { name -> SpecialtyReceipt? in
+            guard name.hasSuffix(".json"), let id = UUID(uuidString: String(name.dropLast(5))) else { return nil }
+            let batch = try readSpecialty(id, in: directory)
+            let location = try specialtyLocation(batch, in: directory)
+            defer { if let location { close(location.fd) } }
+            var remaining = 0
+            var restored = 0
+            for (index, artifact) in batch.artifacts.enumerated() {
+                if let location, specialtyNamedIdentity(artifact, in: location.fd, name: String(index)) {
+                    remaining += 1
+                } else if let parent = try? openDirectory(artifact.url.deletingLastPathComponent()) {
+                    defer { close(parent) }
+                    if specialtyNamedIdentity(artifact, in: parent, name: artifact.url.lastPathComponent),
+                       let data = try? readRecord(id.uuidString + "-\(index).restore", in: directory),
+                       try JSONDecoder().decode(Bool.self, from: data) {
+                        restored += 1
+                    }
+                }
+            }
+            return SpecialtyReceipt(batch: batch, remaining: remaining, restored: restored, inTrash: location?.trashed == true)
+        }.sorted { $0.batch.date > $1.batch.date }
+    }
+
+    func restoreSpecialty(_ id: UUID) throws -> Int {
+        let directory = try openJournal()
+        defer { close(directory) }
+        try lockSpecialty(directory)
+        let batch = try readSpecialty(id, in: directory)
+        guard let location = try specialtyLocation(batch, in: directory) else { return 0 }
+        defer { close(location.fd) }
+        var restored = 0
+        for (index, artifact) in batch.artifacts.enumerated() {
+            let parentURL = artifact.url.deletingLastPathComponent()
+            guard let parent = try? openDirectory(parentURL) else { continue }
+            defer { close(parent) }
+            let leaf = artifact.url.lastPathComponent
+            let target = String(index)
+            var existing = stat()
+            guard artifact.parent.sameObject(as: CleanupIdentity(try directoryInfo(parent, privateDirectory: false))),
+                  currentPath(parent, at: parentURL),
+                  (try? specialtyMatches(artifact, in: location.fd, name: target, moved: true)) == true,
+                  fstatat(parent, leaf, &existing, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else { continue }
+            let mark = id.uuidString + "-\(index).restore"
+            try writeJournal(true, name: mark, in: directory, replacing: true)
+            guard move(target, from: location.fd, to: parent, as: leaf) else { continue }
+            guard (try? specialtyMatches(artifact, in: parent, name: leaf, moved: true)) == true else {
+                _ = move(leaf, from: parent, to: location.fd, as: target)
+                throw specialtyChanged()
+            }
+            guard fsync(parent) == 0, fsync(location.fd) == 0 else { throw failure(L("保存原位恢复状态")) }
+            restored += 1
+        }
+        return restored
+    }
+
+    private func lockSpecialty(_ directory: Int32) throws {
+        guard flock(directory, LOCK_EX | LOCK_NB) == 0 else { throw specialtyChanged() }
+    }
+
+    private func readSpecialty(_ id: UUID, in directory: Int32) throws -> SpecialtyBatch {
+        let batch = try JSONDecoder().decode(SpecialtyBatch.self, from: readRecord(id.uuidString + ".json", in: directory))
+        guard batch.id == id, (1...24).contains(batch.artifacts.count) else { throw specialtyChanged() }
+        return batch
+    }
+
+    private func specialtyLocation(_ batch: SpecialtyBatch, in directory: Int32) throws -> (fd: Int32, trashed: Bool)? {
+        let stage = openat(directory, batch.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if stage >= 0 {
+            guard batch.staging.sameObject(as: CleanupIdentity(try directoryInfo(stage, privateDirectory: true))) else {
+                close(stage)
+                throw specialtyChanged()
+            }
+            return (stage, false)
+        }
+        guard errno == ENOENT else { throw specialtyChanged() }
+        let reported = (try? readRecord(batch.id.uuidString + ".trash", in: directory))
+            .flatMap { try? JSONDecoder().decode(String.self, from: $0) } ?? batch.name
+        guard validTrashName(reported, batch: batch.name) else { throw specialtyChanged() }
+        let fd = open(trash.appendingPathComponent(reported).path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 && errno == ENOENT { return nil }
+        guard fd >= 0 else { throw failure(L("打开专项废纸篓批次")) }
+        do {
+            guard batch.staging.sameObject(as: CleanupIdentity(try directoryInfo(fd, privateDirectory: true))) else {
+                throw specialtyChanged()
+            }
+            return (fd, true)
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    private func sameSpecialtySource(_ artifact: SpecialtyArtifact) throws -> Bool {
+        let current = try specialtySnapshot(artifact.url, kind: artifact.kind)
+        return current.identity == artifact.identity && current.parent.sameObject(as: artifact.parent)
+            && current.fingerprint == artifact.fingerprint && current.bytes == artifact.bytes
+    }
+
+    private func specialtyNamedIdentity(_ artifact: SpecialtyArtifact, in parent: Int32, name: String) -> Bool {
+        var info = stat()
+        return fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+            artifact.identity.matchesMovedFile(CleanupIdentity(info))
+    }
+
+    private func specialtyMatches(_ artifact: SpecialtyArtifact, in parent: Int32,
+                                  name: String, moved: Bool) throws -> Bool {
+        let format = artifact.kind == .xcodeCache ? artifact.url.lastPathComponent : ""
+        let (identity, signature, bytes) = try specialtySignature(parent, name: name, format: format,
+                                                                  device: artifact.identity.device)
+        return (moved ? artifact.identity.matchesMovedFile(identity) : artifact.identity == identity)
+            && signature == artifact.fingerprint && bytes == artifact.bytes
+    }
+
+    private func specialtySignature(_ parent: Int32, name: String, format: String,
+                                    device: Int32) throws -> (CleanupIdentity, String, Int64) {
+        if format.isEmpty {
+            let fd = try openRegular(parent, name, write: false)
+            defer { close(fd) }
+            let identity = CleanupIdentity(try regularInfo(fd))
+            guard identity.device == device, currentObject(fd, under: parent, name: name) else { throw specialtyChanged() }
+            return (identity, "", identity.allocated)
+        }
+        guard SpecialtyKind.cacheNames.contains(format) else { throw specialtyChanged() }
+        let root = try childDirectory(parent, name)
+        defer { close(root) }
+        let identity = CleanupIdentity(try directoryInfo(root, privateDirectory: false))
+        var digest = SHA256()
+        var bytes = identity.allocated
+        var count = 0
+        var files = 0
+
+        func walk(_ directory: Int32, path: [String]) throws {
+            guard path.count <= 8 else { throw specialtyChanged() }
+            for leaf in try names(in: directory).sorted() {
+                try Task.checkCancellation()
+                count += 1
+                var info = stat()
+                guard count <= 100_000, fstatat(directory, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                      info.st_dev == device, info.st_uid == geteuid(), info.st_mode & 0o7022 == 0,
+                      info.st_flags & UInt32(SF_DATALESS | UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND | SF_RESTRICTED) == 0 else {
+                    throw specialtyChanged()
+                }
+                let relative = path + [leaf]
+                let node = CleanupIdentity(info)
+                let relativePath = relative.joined(separator: "/")
+                let metadata = [String(node.inode), String(node.size), String(node.allocated),
+                                String(node.modified), String(node.modifiedNS), String(node.changed),
+                                String(node.changedNS), String(info.st_mode)].joined(separator: ":")
+                digest.update(data: Data("\(relativePath.utf8.count):\(relativePath):\(metadata)\n".utf8))
+                bytes += node.allocated
+                if info.st_mode & S_IFMT == S_IFDIR {
+                    let child = try childDirectory(directory, leaf)
+                    defer { close(child) }
+                    guard currentObject(child, under: directory, name: leaf) else { throw specialtyChanged() }
+                    try walk(child, path: relative)
+                } else {
+                    let file = try openRegular(directory, leaf, write: false)
+                    defer { close(file) }
+                    guard CleanupIdentity(try regularInfo(file)) == node,
+                          cacheFile(file, format: format, path: relative, identity: node) else { throw specialtyChanged() }
+                    files += 1
+                }
+            }
+        }
+
+        try walk(root, path: [])
+        guard files > 0, identity.device == device, currentObject(root, under: parent, name: name),
+              CleanupIdentity(try directoryInfo(root, privateDirectory: false)) == identity else { throw specialtyChanged() }
+        return (identity, digest.finalize().map { String(format: "%02x", $0) }.joined(), bytes)
+    }
+
+    private func cacheFile(_ fd: Int32, format: String, path: [String], identity: CleanupIdentity) -> Bool {
+        guard let name = path.last else { return false }
+        let ext = (name as NSString).pathExtension
+        if name == "modules.timestamp" { return identity.size == 0 }
+        let magic = readPrefix(fd, length: 4)
+        switch format {
+        case "SDKExplicitPrecompiledModules", "ModuleCache.noindex":
+            if name == "Session.modulevalidation" { return (1...4096).contains(identity.size) }
+            return ["pcm", "swiftmodule"].contains(ext) && XcodeBuildArtifacts.compilerHeader(fd, extension: ext)
+        case "SDKStatCaches.noindex":
+            return ext == "sdkstatcache" && magic == Array("STAT".utf8)
+        case "Index.noindex":
+            guard path.starts(with: ["DataStore", "v5"]), path.count >= 4 else { return false }
+            if path[2] == "records" { return magic == Array("IDXR".utf8) }
+            if path[2] == "units" { return magic == Array("IDXU".utf8) }
+            return false
+        default: return false
+        }
+    }
+
+    private func specialtyChanged() -> CleanupError {
+        CleanupError(L("项目正在使用、已变化或有无法验证的内容。请重新核对，已移动的项目可从清理记录恢复。"))
     }
 }

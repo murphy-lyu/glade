@@ -70,6 +70,15 @@ enum Scanner {
                           ])
     }
 
+    static func refreshCapacity(_ previous: ScanResult,
+                                home: URL = FileManager.default.homeDirectoryForCurrentUser) -> ScanResult {
+        let volume = try? FileManager.default.attributesOfFileSystem(forPath: home.path)
+        return ScanResult(volumeName: previous.volumeName,
+                          capacity: (volume?[.systemSize] as? NSNumber)?.int64Value ?? previous.capacity,
+                          free: (volume?[.systemFreeSize] as? NSNumber)?.int64Value ?? previous.free,
+                          tools: previous.tools, protectedSessions: previous.protectedSessions)
+    }
+
     private enum SessionLayout {
         case codex
         case gemini
@@ -277,5 +286,6 @@ enum Scanner {
 }
 
 func sizeText(_ bytes: Int64) -> String {
-    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .decimal)
+    if bytes == 0 { return "0 B" }
+    return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .decimal)
 }

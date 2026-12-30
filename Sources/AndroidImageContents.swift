@@ -89,7 +89,7 @@ enum AndroidImageContents {
         }
     }
 
-    private static func matches(_ file: URL, archivedAs name: String, in archive: URL) throws -> Bool {
+    static func matches(_ file: URL, archivedAs name: String, in archive: URL) throws -> Bool {
         let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return false }
         let local = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
