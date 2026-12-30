@@ -474,6 +474,7 @@ final class ScanModel: ObservableObject {
     func prepareAndroidRecovery(_ item: DevelopmentCleanupItem) {
         guard !specialtyReadOnly, androidRecoveryTask == nil, !developmentLoading, !cleanupRunning, !running, item.canPreview,
               let package = item.androidPackage, let source = item.androidRecoverySource else { return }
+        selectedAndroidID = nil
         androidRecovery?.discard()
         androidRecovery = nil
         androidRecoveryError = nil
@@ -519,6 +520,7 @@ final class ScanModel: ObservableObject {
 
     func discardAndroidRecovery() {
         androidRecoveryTask?.cancel()
+        selectedAndroidID = nil
         androidRecovery?.discard()
         androidRecovery = nil
         androidRecoveryItem = nil
@@ -531,60 +533,67 @@ final class ScanModel: ObservableObject {
     }
 
     func toggleRuntime(_ item: DevelopmentCleanupItem) {
-        guard item.runtimeSelectable, !running, !cleanupRunning, !specialtyReadOnly else { return }
-        selection.removeAll()
+        guard !running, !cleanupRunning, !specialtyReadOnly, !developmentLoading, item.runtimeSelectable,
+              developmentItems?.contains(where: {
+                  $0.runtimeSelectable && $0.id == item.id && $0.appleRuntime == item.appleRuntime
+              }) == true else { return }
         if !runtimeSelection.insert(item.id).inserted { runtimeSelection.remove(item.id) }
     }
 
-    @Published private(set) var removingRuntimes = false
+    @Published private(set) var selectedAndroidID: String?
 
-    func removeRuntimes(_ items: [DevelopmentCleanupItem]) {
-        guard !running, !cleanupRunning, !specialtyReadOnly, !developmentLoading, !items.isEmpty, Set(items.map(\.id)) == runtimeSelection,
-              items.allSatisfy({ selected in selected.runtimeSelectable && developmentItems?.contains {
-                  $0.runtimeSelectable && $0.appleRuntime == selected.appleRuntime && $0.id == selected.id
-              } == true }) else { return }
-        removingRuntimes = true
-        cleanupActivity = .move
-        cleanupMessage = nil
-        releasedBytes = nil
-        let worker = Task.detached(priority: .userInitiated) {
-            let checked = try await AppleRuntimeCatalog.annotate(items)
-            guard checked.allSatisfy(\.runtimeSelectable) else {
-                throw CleanupError(L("保留：Apple 索引未能确认同一构建与架构。"))
-            }
-            return try AppleSimulatorRuntimes.remove(checked)
-        }
-        Task {
-            do {
-                let count = try await worker.value
-                cleanupMessage = L("已移除 %@ 个运行时。", count.formatted())
-            } catch { cleanupMessage = error.localizedDescription }
-            clearCleanupSelection()
-            report = nil
-            developmentItems = nil
-            if let current = result { result = Scanner.refreshCapacity(current) }
-            removingRuntimes = false
-            cleanupActivity = nil
-            offerRescanBriefly()
-        }
+    func canSelectAndroid(_ item: DevelopmentCleanupItem) -> Bool {
+        item.canPreview && androidRecoveryItem == item.id && androidRecovery != nil
+            && AndroidImageRemoval.tools(for: item) != nil
     }
 
-    func removeAndroidImage(_ item: DevelopmentCleanupItem) {
-        guard !specialtyReadOnly, !cleanupRunning, !running, !developmentLoading,
-              androidRecoveryItem == item.id, let recovery = androidRecovery else { return }
-        runCleanup(activity: .move, refreshScope: .disk) { _ in
-            let result = Result {
-                try AndroidImageRemoval.remove(item, recovery: recovery, home: FileManager.default.homeDirectoryForCurrentUser)
-            }
-            return (result, AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()))
-        } finished: { result, receipts in
-            self.androidReceipts = receipts
-            switch result {
-            case .success:
-                self.discardAndroidRecovery()
-                self.cleanupMessage = L("已卸载 Android 系统镜像，可从清理记录恢复。")
-            case .failure(let error): self.cleanupMessage = error.localizedDescription
-            }
+    func toggleAndroid(_ item: DevelopmentCleanupItem) {
+        guard !running, !cleanupRunning, !specialtyReadOnly, canSelectAndroid(item) else { return }
+        selectedAndroidID = selectedAndroidID == item.id ? nil : item.id
+    }
+
+    var homeSelection: HomeSelection {
+        HomeSelection(trash: batch, runtimes: selectedRuntimes,
+                      android: developmentItems?.first { $0.id == selectedAndroidID && canSelectAndroid($0) })
+    }
+
+    func confirmRemoval(_ request: HomeSelection) {
+        guard !running, !cleanupRunning, !specialtyReadOnly, !developmentLoading,
+              !request.systemItems.isEmpty, request.matches(homeSelection),
+              request.android?.id == selectedAndroidID,
+              Set(request.runtimes.map(\.id)) == runtimeSelection else { return }
+        let recovery = androidRecovery
+        releasedBytes = nil
+        runCleanup(activity: .move, refreshScope: .disk) { storage in
+            var messages = [String]()
+            var receipts: [AndroidImageRemoval.Receipt]?
+            do {
+                let checked = request.runtimes.isEmpty ? [] : try await AppleRuntimeCatalog.annotate(request.runtimes)
+                guard checked.count == request.runtimes.count, checked.allSatisfy(\.runtimeSelectable) else {
+                    throw CleanupError(L("保留：Apple 索引未能确认同一构建与架构。"))
+                }
+                // Stop at the first failure. Never proceed to irreversible removal after a partial move.
+                if request.trash.count > 0 {
+                    let (moved, problem) = request.trash.move(using: storage)
+                    messages.append(L("已移到废纸篓 %@ 项。", moved.formatted()))
+                    if let problem { throw CleanupError(problem + " " + L("请核对清理记录。")) }
+                    guard moved == request.trash.count else { throw CleanupError(L("请核对清理记录。")) }
+                }
+                if let image = request.android {
+                    guard let recovery else { throw CleanupError(L("请重新扫描。")) }
+                    defer { receipts = AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()) }
+                    _ = try AndroidImageRemoval.remove(image, recovery: recovery, home: FileManager.default.homeDirectoryForCurrentUser)
+                    messages.append(L("已卸载 Android 系统镜像，可从清理记录恢复。"))
+                }
+                if !checked.isEmpty {
+                    let count = try AppleSimulatorRuntimes.remove(checked)
+                    messages.append(L("已移除 %@ 个运行时。", count.formatted()))
+                }
+            } catch { messages.append(error.localizedDescription) }
+            return (messages.joined(separator: " "), receipts)
+        } finished: { message, receipts in
+            if let receipts { self.androidReceipts = receipts }
+            self.cleanupMessage = message
         }
     }
 
@@ -691,12 +700,11 @@ final class ScanModel: ObservableObject {
         guard !running, !cleanupRunning, !specialtyReadOnly, let report, !ids.isEmpty else { return }
         let allowed = Set(scope.flatMap { report.ids(for: $0) })
         guard ids.isSubset(of: allowed) else { return }
-        runtimeSelection.removeAll()
         if ids.isSubset(of: selection) { selection.subtract(ids) }
         else { selection.formUnion(ids) }
     }
 
-    func clearCleanupSelection() { selection.removeAll(); runtimeSelection.removeAll() }
+    func clearCleanupSelection() { selection.removeAll(); runtimeSelection.removeAll(); selectedAndroidID = nil }
 
     func retryGradleCleanup() {
         guard report?.gradleBusy == true, !running, !cleanupRunning, !specialtyReadOnly else { return }
@@ -710,7 +718,6 @@ final class ScanModel: ObservableObject {
             case .success(let plan):
                 if !plan.entries.isEmpty {
                     scan.plans.append(plan)
-                    self.runtimeSelection.removeAll()
                     self.selection.insert(plan.source.path)
                 }
             case .failure(let error):
@@ -723,7 +730,7 @@ final class ScanModel: ObservableObject {
 
     func performCleanup() {
         let current = batch
-        guard !specialtyReadOnly, !running, !cleanupRunning, current.count > 0 else { return }
+        guard runtimeSelection.isEmpty, selectedAndroidID == nil, !specialtyReadOnly, !running, !cleanupRunning, current.count > 0 else { return }
         runCleanup(activity: .move, refreshScope: .disk) { storage in
             current.move(using: storage)
         } finished: { moved, problem in
@@ -795,7 +802,7 @@ final class ScanModel: ObservableObject {
 
     private func runCleanup<T: Sendable>(
         activity: CleanupActivity, refreshScope: Scanner.CleanupScope? = nil,
-        _ operation: @escaping @Sendable (CleanupStorage) throws -> T,
+        _ operation: @escaping @Sendable (CleanupStorage) async throws -> T,
         finished: @escaping (T) -> Void
     ) {
         cleanupActivity = activity
@@ -804,7 +811,9 @@ final class ScanModel: ObservableObject {
         let service = cleanup
         let previous = result
         let worker = Task.detached(priority: .utility) {
-            let outcome = Result { try operation(service) }
+            let outcome: Result<T, Error>
+            do { outcome = .success(try await operation(service)) }
+            catch { outcome = .failure(error) }
             let refreshed: ScanResult?
             if let refreshScope, let previous {
                 refreshed = try? Scanner.refreshAfterCleanup(previous, scope: refreshScope)
@@ -835,6 +844,12 @@ final class ScanModel: ObservableObject {
         }
     }
 
+    func applyScan(_ scanned: HomeScan) {
+        report = scanned
+        developmentItems = scanned.development
+        selection = scanned.recommended
+    }
+
     func scan() {
         guard !running, !cleanupRunning, !scope.isEmpty else { return }
         dismissRescanOffer()
@@ -855,9 +870,7 @@ final class ScanModel: ObservableObject {
             do {
                 let scanned = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 try Task.checkCancellation()
-                report = scanned
-                developmentItems = scanned.development
-                selection = scanned.recommended
+                applyScan(scanned)
                 if let current = result { result = Scanner.refreshCapacity(current) }
             } catch is CancellationError {
                 error = L("扫描已取消")

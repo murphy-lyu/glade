@@ -26,7 +26,7 @@ let compiler = try store.specialtySnapshot(cache, kind: .xcodeCache)
 precondition(artifact.bytes > 0 && compiler.bytes > 0)
 let opened = open(archive.path, O_RDONLY | O_CLOEXEC)
 precondition(opened >= 0)
-let seenOpen = try SpecialtyInspection.inUse(artifact)
+let seenOpen = try SpecialtyInspection.hasOpenHandles(artifact)
 precondition(seenOpen)
 do {
     _ = try store.moveSpecialty([artifact])
@@ -37,7 +37,7 @@ do {
 close(opened)
 
 let busyCache = open(compilerFile.path, O_RDONLY | O_CLOEXEC)
-let seenNestedOpen = try SpecialtyInspection.inUse(compiler)
+let seenNestedOpen = try SpecialtyInspection.hasOpenHandles(compiler)
 precondition(busyCache >= 0 && seenNestedOpen)
 close(busyCache)
 
@@ -57,7 +57,21 @@ let restored = try store.restoreSpecialty(partial.id)
 }
 let cleanArchive = try store.specialtySnapshot(archive, kind: .ndk27)
 let batchBytes = cleanArchive.bytes + compiler.bytes
-let id = try store.moveSpecialty([cleanArchive, compiler])
+// Real builds or emulators on the host must block the default operation.
+// Exercise the isolated fixtures with their actual handle checks in that case.
+let hostBusy = try SpecialtyInspection.inUse(cleanArchive) || SpecialtyInspection.inUse(compiler)
+let id: UUID
+if hostBusy {
+    do {
+        _ = try store.moveSpecialty([cleanArchive, compiler])
+        fatalError("Expected host activity to block this move")
+    } catch {
+        precondition(files.fileExists(atPath: archive.path) && files.fileExists(atPath: cache.path))
+    }
+    id = try store.moveSpecialty([cleanArchive, compiler], busy: SpecialtyInspection.hasOpenHandles)
+} else {
+    id = try store.moveSpecialty([cleanArchive, compiler])
+}
 let moved = try store.specialtyReceipts().first { $0.id == id }!
 precondition(!files.fileExists(atPath: archive.path) && !files.fileExists(atPath: cache.path))
 precondition(moved.inTrash && moved.remaining == 2 && moved.releasedBytes == 0)
@@ -82,3 +96,10 @@ do {
     fatalError("Cache with a symlink was accepted")
 } catch {}
 print("Specialty checks passed: open handles, late use, durable staging, exclusive restore, byte accounting (\(batchBytes) moved; 0 freed)")
+
+let derived = root.appendingPathComponent("Example App")
+let workspace = root.appendingPathComponent("Example.xcodeproj")
+precondition(!SpecialtyInspection.usesBuildRoot("p42\nn\(derived.path)-other/build.db\nn/usr/bin/swift", root: derived, workspace: workspace))
+precondition(SpecialtyInspection.usesBuildRoot("p42\nn\(derived.path)/Build/build.db", root: derived, workspace: workspace))
+precondition(SpecialtyInspection.usesBuildRoot("p42\nn\(workspace.path)/project.pbxproj", root: derived, workspace: workspace))
+print("PASS: build directory, workspace and unrelated compiler paths")

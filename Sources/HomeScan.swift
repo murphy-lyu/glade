@@ -12,8 +12,8 @@ enum ScanCategory: String, CaseIterable, Identifiable, Sendable {
         case .gradle: return L("Gradle 构建缓存")
         case .archives: return L("下载压缩包")
         case .caches: return L("Xcode 编译缓存")
-        case .runtimes: return L("模拟器运行时")
-        case .images: return L("Android 系统镜像")
+        case .runtimes: return DevelopmentCleanupKind.appleRuntime.title
+        case .images: return DevelopmentCleanupKind.androidImage.title
         }
     }
 
@@ -170,5 +170,26 @@ struct HomeBatch: Sendable {
             }
             return (moved, nil)
         } catch { return (moved, error.localizedDescription) }
+    }
+}
+
+// Freeze the exact file plans and system targets shown in the confirmation.
+struct HomeSelection: Sendable {
+    let trash: HomeBatch
+    let runtimes: [DevelopmentCleanupItem]
+    let android: DevelopmentCleanupItem?
+
+    var systemItems: [DevelopmentCleanupItem] { runtimes + (android.map { [$0] } ?? []) }
+    var systemBytes: Int64 { systemItems.compactMap(\.bytes).reduce(0, +) }
+    var count: Int { trash.count + systemItems.count }
+    var bytes: Int64 { trash.bytes + systemBytes }
+    var mixed: Bool { [trash.count > 0, !runtimes.isEmpty, android != nil].filter { $0 }.count > 1 }
+
+    func matches(_ other: Self) -> Bool {
+        trash.plans == other.trash.plans && trash.files == other.trash.files &&
+        systemItems.count == other.systemItems.count && zip(systemItems, other.systemItems).allSatisfy {
+            $0.id == $1.id && $0.appleRuntime == $1.appleRuntime && $0.simulatorCount == $1.simulatorCount &&
+            $0.bytes == $1.bytes && $0.androidPackage == $1.androidPackage && $0.androidDirectory == $1.androidDirectory
+        }
     }
 }

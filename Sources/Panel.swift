@@ -35,9 +35,7 @@ struct Panel: View {
     @SwiftUI.State private var showingAllProjects = false
     @SwiftUI.State private var projectFolder = 0
     @SwiftUI.State private var projectScrollRequest = false
-    @SwiftUI.State private var runtimeConfirmation: [DevelopmentCleanupItem] = []
-    @SwiftUI.State private var androidRemovalItem: DevelopmentCleanupItem?
-    @SwiftUI.State private var selectedAndroidID: String?
+    @SwiftUI.State private var confirmation: HomeSelection?
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -86,23 +84,37 @@ struct Panel: View {
         .task {
             if model.specialtyReadOnly && model.report == nil { model.scan() }
         }
-        .alert(L("移除所选模拟器运行时？"), isPresented: Binding(
-            get: { !runtimeConfirmation.isEmpty }, set: { if !$0 { runtimeConfirmation = [] } }
-        ), presenting: runtimeConfirmation.isEmpty ? nil : runtimeConfirmation) { items in
-            Button(L("移除运行时"), role: .destructive) { model.removeRuntimes(items) }
+        .alert(confirmationTitle, isPresented: Binding(
+            get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
+        ), presenting: confirmation) { request in
+            Button(request.mixed ? L("确认处理") : (request.android == nil ? L("移除运行时") : L("卸载系统镜像")),
+                   role: .destructive) { model.confirmRemoval(request) }
             Button(L("取消"), role: .cancel) {}
-        } message: { items in
-            Text(items.map(\.title).joined(separator: "\n") + "\n\n" +
-                 L("不会删除模拟器设备数据。关联的模拟器和预览将不可用，需通过 Xcode 重新下载。此操作无法从清理记录恢复。"))
+        } message: { request in
+            Text(confirmationMessage(request))
         }
-        .alert(L("卸载此 Android 系统镜像？"), isPresented: Binding(
-            get: { androidRemovalItem != nil }, set: { if !$0 { androidRemovalItem = nil } }
-        ), presenting: androidRemovalItem) { item in
-            Button(L("卸载系统镜像"), role: .destructive) { model.removeAndroidImage(item) }
-            Button(L("取消"), role: .cancel) {}
-        } message: { item in
-            Text(item.title + "\n" + item.path + "\n\n" + L("Glade 会重新核对 AVD 引用。恢复副本会保留，暂不会释放全部空间。"))
+    }
+
+    private var confirmationTitle: String {
+        if confirmation?.mixed == true { return L("处理所选项目？") }
+        return confirmation?.android == nil ? L("移除所选模拟器运行时？") : L("卸载此 Android 系统镜像？")
+    }
+
+    private func confirmationMessage(_ request: HomeSelection) -> String {
+        var sections = [String]()
+        if request.trash.count > 0 {
+            sections.append(L("本批 %@ 项 · %@", request.trash.count.formatted(), sizeText(request.trash.bytes)) +
+                            "\n" + L("移到废纸篓，可从清理记录恢复"))
         }
+        if let image = request.android {
+            sections.append(L("卸载系统镜像") + " · " + image.title + "\n" + image.path + "\n" +
+                            L("Glade 会重新核对 AVD 引用。恢复副本会保留，暂不会释放全部空间。"))
+        }
+        if !request.runtimes.isEmpty {
+            sections.append(L("移除运行时") + "\n" + request.runtimes.map(\.title).joined(separator: "\n") + "\n" +
+                            L("不会删除模拟器设备数据。关联的模拟器和预览将不可用，需通过 Xcode 重新下载。此操作无法从清理记录恢复。"))
+        }
+        return sections.joined(separator: "\n\n")
     }
 
     private var overviewPage: some View {
@@ -152,9 +164,12 @@ struct Panel: View {
     }
 
     private func metrics(_ report: HomeScan) -> some View {
-        let batch = model.batch
+        let batch = model.homeSelection
+        let detail = batch.systemItems.isEmpty
+            ? L("已通过安全核对")
+            : L("含已选系统组件")
         return HStack(spacing: 0) {
-            specialtyMetric(L("可清理总量"), sizeText(report.eligibleBytes), L("已通过安全核对"))
+            specialtyMetric(L("可清理总量"), sizeText(report.eligibleBytes + batch.systemBytes), detail)
             Rectangle().fill(line).frame(width: 1, height: 43)
             specialtyMetric(L("本批大小"), sizeText(batch.bytes), L("本批已选 %@ 项", batch.count.formatted()))
             Rectangle().fill(line).frame(width: 1, height: 43)
@@ -182,7 +197,6 @@ struct Panel: View {
                 Spacer()
                 if model.report != nil && !model.specialtyReadOnly {
                     Button {
-                        selectedAndroidID = nil
                         expanded.removeAll()
                         model.editScope()
                     } label: { Label(L("修改扫描范围"), systemImage: "slider.horizontal.3") }
@@ -253,24 +267,30 @@ struct Panel: View {
             if report == nil || !ids.isEmpty {
                 checkBox(label: category.title, checked: checked, disabled: model.cleanupRunning || model.specialtyReadOnly) {
                     if report == nil { model.toggleScope(category) }
-                    else { selectedAndroidID = nil; model.toggleSelection(ids) }
+                    else { model.toggleSelection(ids) }
                 }
             } else if category == .gradle && report?.gradleBusy == true {
-                Button { selectedAndroidID = nil; model.retryGradleCleanup() } label: { Image(systemName: "arrow.clockwise").frame(width: 22, height: 25) }
+                Button { model.retryGradleCleanup() } label: { Image(systemName: "arrow.clockwise").frame(width: 22, height: 25) }
                     .buttonStyle(.plain).help(L("重新核对")).disabled(model.cleanupRunning)
             } else { Color.clear.frame(width: 22, height: 1) }
         }.font(.system(size: 12)).padding(.horizontal, 10)
     }
 
-    @ViewBuilder private func categoryIcon(_ category: ScanCategory) -> some View {
+    private func categoryIcon(_ category: ScanCategory) -> some View {
+        let symbol: String
         switch category {
-        case .builds: toolIcon("Xcode")
-        case .gradle: toolIcon("Gradle")
-        case .archives: Image(systemName: "doc.zipper").frame(width: 23)
-        case .caches: Image(systemName: "square.stack.3d.up").frame(width: 23)
-        case .runtimes: Image(systemName: "iphone").frame(width: 23)
-        case .images: Image(systemName: "externaldrive").frame(width: 23)
+        case .builds: symbol = "hammer"
+        case .gradle: symbol = "shippingbox"
+        case .archives: symbol = "doc.zipper"
+        case .caches: symbol = "square.stack.3d.up"
+        case .runtimes: symbol = "iphone"
+        case .images: symbol = "externaldrive"
         }
+        return Image(systemName: symbol)
+            .symbolRenderingMode(.monochrome)
+            .font(.system(size: 16, weight: .regular))
+            .frame(width: 23, height: 23)
+            .accessibilityHidden(true)
     }
 
     private func categoryDetails(_ category: ScanCategory, _ report: HomeScan) -> some View {
@@ -289,7 +309,6 @@ struct Panel: View {
                     }
                     if plans.count > 1 {
                         checkBox(label: plan.source.path, checked: model.selection.contains(plan.source.path), disabled: model.cleanupRunning) {
-                            selectedAndroidID = nil
                             model.toggleSelection([plan.source.path])
                         }
                     }
@@ -327,7 +346,7 @@ struct Panel: View {
                     .font(.system(size: 12)).foregroundStyle(muted).monospacedDigit()
                 if eligible {
                     Toggle(L("选择 %@ 清理", first.kind.title), isOn: Binding(
-                        get: { selected }, set: { _ in selectedAndroidID = nil; model.toggleSelection(Set(group.map(\.id))) }
+                        get: { selected }, set: { _ in model.toggleSelection(Set(group.map(\.id))) }
                     ))
                     .labelsHidden()
                     .toggleStyle(.checkbox)
@@ -405,14 +424,12 @@ struct Panel: View {
             if item.runtimeSelectable {
                 checkBox(label: item.title, checked: model.runtimeSelection.contains(item.id),
                          disabled: model.running || model.cleanupRunning || model.developmentLoading) {
-                    selectedAndroidID = nil
                     model.toggleRuntime(item)
                 }
-            } else if canSelectAndroid(item) {
-                checkBox(label: L("选择 Android 系统镜像"), checked: selectedAndroidID == item.id,
+            } else if model.canSelectAndroid(item) {
+                checkBox(label: L("选择 Android 系统镜像"), checked: model.selectedAndroidID == item.id,
                          disabled: model.running || model.cleanupRunning || model.developmentLoading) {
-                    if selectedAndroidID == item.id { selectedAndroidID = nil }
-                    else { model.clearCleanupSelection(); selectedAndroidID = item.id }
+                    model.toggleAndroid(item)
                 }
             }
         }.padding(.horizontal, 7).padding(.vertical, 8)
@@ -464,14 +481,7 @@ struct Panel: View {
         }
     }
 
-    private func canSelectAndroid(_ item: DevelopmentCleanupItem) -> Bool {
-        item.canPreview && model.androidRecoveryItem == item.id && model.androidRecovery != nil
-            && AndroidImageRemoval.tools(for: item) != nil
-    }
 
-    private var selectedAndroid: DevelopmentCleanupItem? {
-        model.developmentItems?.first { $0.id == selectedAndroidID && canSelectAndroid($0) }
-    }
 
     private var projectSection: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -828,42 +838,6 @@ struct Panel: View {
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(line) }
     }
 
-    private static let xcodeIcon: NSImage? = {
-        let workspace = NSWorkspace.shared
-        guard let url = workspace.urlForApplication(withBundleIdentifier: "com.apple.dt.Xcode") else { return nil }
-        return workspace.icon(forFile: url.path)
-    }()
-
-    private static let gradleIcon: NSImage? = {
-        guard let url = Bundle.main.url(forResource: "GradleIcon", withExtension: "png") else { return nil }
-        return NSImage(contentsOf: url)
-    }()
-
-    private func toolIcon(_ tool: String) -> some View {
-        let toolImage: NSImage?
-        switch tool {
-        case "Xcode": toolImage = Self.xcodeIcon
-        case "Gradle": toolImage = Self.gradleIcon
-        default: toolImage = nil
-        }
-
-        return Group {
-            if let icon = toolImage {
-                Image(nsImage: icon)
-                    .renderingMode(.original)
-                    .resizable()
-                    .scaledToFit()
-                    .padding(tool == "Gradle" ? 2 : 0)
-            } else {
-                Image(systemName: tool == "Xcode" ? "hammer.fill" : "shippingbox.fill")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(muted)
-            }
-        }
-        .frame(width: 23, height: 23)
-        .accessibilityHidden(true)
-    }
-
     private func checkBox(label: String, checked: Bool, disabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             ZStack {
@@ -1202,7 +1176,7 @@ struct Panel: View {
     }
 
     private enum FooterAction {
-        case scan, rescan, cancelScan, review, retryGradle, move, history, trash, android, runtime
+        case scan, rescan, cancelScan, review, retryGradle, move, history, trash, android, runtime, mixed
 
         var label: (title: String, icon: String) {
             switch self {
@@ -1214,6 +1188,7 @@ struct Panel: View {
             case .move: return (L("清理中…"), "trash")
             case .history: return (L("处理中…"), "arrow.clockwise")
             case .trash: return (L("移到废纸篓"), "trash")
+            case .mixed: return (L("处理所选…"), "checklist")
             case .runtime: return (L("移除运行时"), "externaldrive.badge.minus")
             case .android: return (L("卸载系统镜像…"), "externaldrive.badge.minus")
             }
@@ -1225,9 +1200,11 @@ struct Panel: View {
         if model.cleanupMoving { return .move }
         if model.cleanupHistoryRunning { return .history }
         if model.cleanupRunning { return .review }
-        if !model.selectedRuntimes.isEmpty { return .runtime }
-        if selectedAndroid != nil { return .android }
-        if model.batch.count > 0 { return .trash }
+        let selected = model.homeSelection
+        if selected.mixed { return .mixed }
+        if !selected.runtimes.isEmpty { return .runtime }
+        if selected.android != nil { return .android }
+        if selected.trash.count > 0 { return .trash }
         if model.report?.gradleBusy == true { return .retryGradle }
         return model.offersRescan ? .rescan : .scan
     }
@@ -1236,17 +1213,16 @@ struct Panel: View {
         let action = currentFooterAction
         let reviewing = action == .review
         var label = action.label
-        if model.removingRuntimes { label.title = L("正在移除运行时…") }
         if action == .trash { label.title = L("清理 %@", sizeText(model.batch.bytes)) }
         let available: Bool
         switch action {
         case .review, .move, .history: available = false
-        case .android, .runtime: available = !model.developmentLoading
+        case .android, .runtime, .mixed: available = !model.developmentLoading
         case .scan, .rescan: available = !model.scope.isEmpty
         case .cancelScan, .trash, .retryGradle: available = true
         }
 
-        return Button(role: action == .trash || action == .android || action == .runtime ? .destructive : nil) {
+        return Button(role: action == .trash || action == .android || action == .runtime || action == .mixed ? .destructive : nil) {
             if let event = NSApp.currentEvent {
                 if event.type == .keyDown && event.isARepeat { return }
                 // Do not let a second click on the scan button cancel or trash.
@@ -1255,20 +1231,17 @@ struct Panel: View {
             }
             switch action {
             case .scan, .rescan:
-                selectedAndroidID = nil
                 expanded.removeAll()
                 scanScrollRequest.toggle()
                 model.scan()
             case .cancelScan:
                 model.cancel()
             case .retryGradle:
-                selectedAndroidID = nil; model.retryGradleCleanup()
+                model.retryGradleCleanup()
             case .trash:
                 model.performCleanup()
-            case .runtime:
-                runtimeConfirmation = model.selectedRuntimes
-            case .android:
-                androidRemovalItem = selectedAndroid
+            case .runtime, .android, .mixed:
+                confirmation = model.homeSelection
             case .review, .move, .history:
                 break
             }
@@ -1304,24 +1277,28 @@ struct Panel: View {
     }
 
     private var footerSummary: some View {
-        HStack(spacing: 12) {
+        let selected = model.homeSelection
+        return HStack(spacing: 12) {
             Image(systemName: "cylinder").font(.system(size: 24)).foregroundStyle(muted)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                if model.removingRuntimes {
-                    Text(L("正在移除运行时…"))
-                } else if !model.selectedRuntimes.isEmpty {
-                    Text(L("已选 %@ 个运行时 · %@", model.selectedRuntimes.count.formatted(),
-                           sizeText(model.selectedRuntimes.compactMap(\.bytes).reduce(0, +))))
+                if model.cleanupMoving {
+                    Text(L("清理中…"))
+                } else if selected.mixed {
+                    Text(L("本批 %@ 项 · %@", selected.count.formatted(), sizeText(selected.bytes)))
+                        .font(.system(size: 16, weight: .semibold)).monospacedDigit()
+                    Text(selected.runtimes.isEmpty ? L("含已选系统组件") : L("保留设备数据 · 需重新下载才能使用"))
+                        .font(.system(size: 11)).foregroundStyle(muted)
+                } else if !selected.runtimes.isEmpty {
+                    Text(L("已选 %@ 个运行时 · %@", selected.runtimes.count.formatted(),
+                           sizeText(selected.bytes)))
                         .font(.system(size: 15, weight: .semibold))
                     Text(L("保留设备数据 · 需重新下载才能使用")).font(.system(size: 11)).foregroundStyle(muted)
-                } else if let image = selectedAndroid {
+                } else if let image = selected.android {
                     Text(image.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                    Text(L("Android 系统镜像")).font(.system(size: 11)).foregroundStyle(muted)
-                } else if model.cleanupMoving {
-                    Text(L("清理中…"))
-                } else if model.batch.count > 0 {
-                    Text(L("本批 %@ 项 · %@", model.batch.count.formatted(), sizeText(model.batch.bytes)))
+                    Text(DevelopmentCleanupKind.androidImage.title).font(.system(size: 11)).foregroundStyle(muted)
+                } else if selected.trash.count > 0 {
+                    Text(L("本批 %@ 项 · %@", selected.count.formatted(), sizeText(selected.bytes)))
                         .font(.system(size: 16, weight: .semibold)).monospacedDigit()
                     Text(L("移到废纸篓，可从清理记录恢复")).font(.system(size: 11)).foregroundStyle(muted)
                 } else if let message = model.cleanupMessage {

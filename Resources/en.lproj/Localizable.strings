@@ -448,3 +448,13 @@
 "已达到目录扫描上限" = "Folder scan limit reached";
 "已达到本次核对上限（24 项）" = "Verification limit reached (24 items)";
 "%@ 处未完成扫描 · 查看原因" = "%@ locations skipped · Show details";
+"处理所选…" = "Review Selection…";
+"确认处理" = "Confirm Cleanup";
+"处理所选项目？" = "Clean up selected items?";
+"含已选系统组件" = "Includes selected system components";
+"请重新扫描。" = "Please scan again.";
+"Android 模拟器系统镜像" = "Android Emulator System Images";
+"最近 5 分钟内有改动，请稍后重新扫描。" = "Modified in the last 5 minutes. Scan again later.";
+"此工程或缓存正在使用，结束相关任务后重新扫描。" = "This project or cache is in use. Scan again after the task finishes.";
+"下载包或相关工具正在使用，请稍后重新扫描。" = "The archive or a related tool is in use. Scan again later.";
+"扫描期间文件有变化，请重新扫描。" = "Files changed during the scan. Scan again.";

@@ -108,9 +108,15 @@ enum SpecialtyInspection {
                         return SpecialtyCandidate(url: url, kind: kind, bytes: before.bytes, artifact: nil, reason: reason)
                     }
                 }
-                guard Date().timeIntervalSince1970 - Double(before.identity.modified) >= 300,
-                      try !inUse(before), try storage.specialtySnapshot(url, kind: kind) == before else {
-                    throw CleanupError(L("正在使用或文件有变化，请稍后重新核对。"))
+                guard Date().timeIntervalSince1970 - Double(before.identity.modified) >= 300 else {
+                    throw CleanupError(L("最近 5 分钟内有改动，请稍后重新扫描。"))
+                }
+                guard try !inUse(before) else {
+                    throw CleanupError(kind == .xcodeCache ? L("此工程或缓存正在使用，结束相关任务后重新扫描。")
+                        : L("下载包或相关工具正在使用，请稍后重新扫描。"))
+                }
+                guard try storage.specialtySnapshot(url, kind: kind) == before else {
+                    throw CleanupError(L("扫描期间文件有变化，请重新扫描。"))
                 }
                 verified = before
                 reason = kind == .xcodeCache ? L("已核对 Xcode 工程和缓存格式 · 可由构建重建")
@@ -264,17 +270,35 @@ enum SpecialtyInspection {
     }
 
     static func inUse(_ artifact: SpecialtyArtifact) throws -> Bool {
+        if artifact.kind == .xcodeCache {
+            if try hasOpenHandles(artifact) { return true }
+            // An idle Xcode or a compiler for another project is not evidence of use.
+            let root = artifact.url.deletingLastPathComponent()
+            let workspace = XcodeBuildArtifacts.verifiedWorkspace(for: root.appendingPathComponent("Build/Intermediates.noindex"))
+            let tools = ["Xcode", "xcodebuild", "swift", "clang", "XCBBuildService", "SWBBuildService", "SourceKitService"]
+            let args = ["-nP", "-a", "-u", String(geteuid()), "-Fpfn"] + tools.flatMap { ["-c", $0] }
+            let paths = try checkedCommand("/usr/sbin/lsof", args, acceptsNoMatches: true, pathRecords: true)
+            return usesBuildRoot(paths, root: root, workspace: workspace)
+        }
         let commands = try checkedCommand("/bin/ps", ["-ax", "-o", "comm="], acceptsNoMatches: false)
         let running = commands.split(whereSeparator: \.isNewline).map {
             ($0.trimmingCharacters(in: .whitespaces) as NSString).lastPathComponent.lowercased()
         }
-        let compilers: Set<String> = ["xcode", "xcodebuild", "swift", "swiftc", "swift-frontend", "clang",
-                                      "clang++", "xcbbuildservice", "swbbuildservice", "sourcekitservice"]
         let android: Set<String> = ["studio", "emulator", "sdkmanager", "unzip", "ditto", "bsdtar", "tar"]
-        if running.contains(where: {
-            artifact.kind == .xcodeCache ? compilers.contains($0) :
-                android.contains($0) || $0.hasPrefix("qemu-system")
-        }) { return true }
+        if running.contains(where: { android.contains($0) || $0.hasPrefix("qemu-system") }) { return true }
+        return try hasOpenHandles(artifact)
+    }
+
+    static func usesBuildRoot(_ records: String, root: URL, workspace: URL?) -> Bool {
+        let roots = [root.path] + [workspace?.path].compactMap { $0 }
+        return records.split(whereSeparator: \.isNewline).contains { record in
+            guard record.hasPrefix("n/") else { return false }
+            let path = record.dropFirst()
+            return roots.contains { path == $0 || path.hasPrefix($0 + "/") }
+        }
+    }
+
+    static func hasOpenHandles(_ artifact: SpecialtyArtifact) throws -> Bool {
         let target = artifact.kind == .xcodeCache ? ["+D", artifact.url.path] : ["--", artifact.url.path]
         let handles = try checkedCommand("/usr/sbin/lsof", ["-t", "-a", "-u", String(geteuid())] + target,
                                          acceptsNoMatches: true)
@@ -282,7 +306,7 @@ enum SpecialtyInspection {
     }
 
     private static func checkedCommand(_ program: String, _ arguments: [String],
-                                       acceptsNoMatches: Bool) throws -> String {
+                                       acceptsNoMatches: Bool, pathRecords: Bool = false) throws -> String {
         let command = Process()
         let output = Pipe()
         command.executableURL = URL(fileURLWithPath: program)
@@ -298,7 +322,10 @@ enum SpecialtyInspection {
         let result = String(decoding: data, as: UTF8.self)
         // lsof +D can return 1 even when it reports a matching PID.
         let pidList = result.split(whereSeparator: \.isWhitespace).allSatisfy { Int($0) != nil }
-        let validStatus = acceptsNoMatches ? (0...1).contains(command.terminationStatus) && pidList
+        let validOutput = pathRecords ? result.split(whereSeparator: \.isNewline).allSatisfy {
+            $0.first == "n" || $0.first == "f" || ($0.first == "p" && Int($0.dropFirst()) != nil)
+        } : pidList
+        let validStatus = acceptsNoMatches ? (0...1).contains(command.terminationStatus) && validOutput
                                          : command.terminationStatus == 0
         guard command.terminationReason == .exit, validStatus else {
             throw CleanupError(L("无法完成占用检查，请稍后重试。"))

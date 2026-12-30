@@ -7,8 +7,8 @@ enum DevelopmentCleanupKind: String, Codable, Sendable, CaseIterable {
     var title: String {
         switch self {
         case .xcodeBuild: return L("Xcode 编译产物")
-        case .appleRuntime: return L("Apple 模拟器运行时")
-        case .androidImage: return L("Android 系统镜像")
+        case .appleRuntime: return L("Xcode 模拟器运行时")
+        case .androidImage: return L("Android 模拟器系统镜像")
         }
     }
 }

@@ -865,6 +865,7 @@ extension CleanupStorage {
                   currentPath(parent, at: parentURL),
                   currentObject(stage, under: directory, name: name),
                   try specialtyMatches(artifact, in: parent, name: leaf, moved: false),
+                  try (artifact.kind != .xcodeCache || !busy(artifact)),
                   move(leaf, from: parent, to: stage, as: target) else { throw specialtyChanged() }
             guard (try? specialtyMatches(artifact, in: stage, name: target, moved: true)) == true else {
                 _ = move(target, from: stage, to: parent, as: leaf)
