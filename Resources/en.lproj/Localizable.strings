@@ -406,3 +406,4 @@
 "部分开发目录未能完整扫描。" = "Some development folders could not be fully scanned.";
 "勾选要清理的项目" = "Select the items to clean up";
 "展开后自动扫描" = "Expand to scan automatically";
+"Gradle 正持有缓存锁。锁释放后可以重新核对。" = "Gradle holds the cache lock. Check again after the lock is released.";

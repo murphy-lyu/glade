@@ -84,13 +84,16 @@ private func test(systemTrash: Bool) throws {
     }
     try require(ready.fileHandleForReading.readData(ofLength: 1) == Data([1]), "child did not acquire lock")
     do {
+        _ = try storage.preview()
+        throw TestFailure("preview ignored Gradle lock")
+    } catch is GradleCacheBusy {}
+    do {
         _ = try storage.execute(plan)
         throw TestFailure("execution ignored Gradle lock")
-    } catch let error as CleanupError {
-        try require(error.localizedDescription.contains("正在使用"), "lock contention had wrong error")
-    }
+    } catch is GradleCacheBusy {}
     release.fileHandleForWriting.closeFile()
     process.waitUntilExit()
+    try require(try storage.preview().entries == plan.entries, "released lock should allow a fresh preview")
     try require(files.fileExists(atPath: one.path), "in-use check changed cache")
 
     let replaced = two.deletingLastPathComponent().appendingPathComponent("old-two")

@@ -359,6 +359,7 @@ final class ScanModel: ObservableObject {
     @Published var error: String?
     @Published private(set) var selected = Set<URL>()
     @Published private(set) var cleanupPlan: CleanupPlan?
+    @Published private(set) var gradleCacheWaiting = false
     @Published private(set) var cleanupReceipts: [CleanupReceipt] = []
     private enum CleanupActivity { case preview, move, restore, history }
     @Published private var cleanupActivity: CleanupActivity?
@@ -555,6 +556,7 @@ final class ScanModel: ObservableObject {
         guard !cleanupRunning, !running else { return }
         selected.removeAll()
         cleanupPlan = nil
+        gradleCacheWaiting = false
     }
 
     func restoreAndroidImage(_ receipt: AndroidImageRemoval.Receipt) {
@@ -662,6 +664,7 @@ final class ScanModel: ObservableObject {
         }
         selected.removeAll()
         cleanupPlan = nil
+        gradleCacheWaiting = false
         let output = URL(fileURLWithPath: item.path, isDirectory: true)
         runCleanup { try $0.previewXcode(at: output) } finished: { plan in
             if plan.entries.isEmpty {
@@ -672,17 +675,30 @@ final class ScanModel: ObservableObject {
         }
     }
 
+    func retryGradleCleanup() {
+        guard gradleCacheWaiting, !selected.isEmpty else { return }
+        prepareCleanup()
+    }
+
     private func prepareCleanup() {
         guard !running, !cleanupRunning else { return }
         cleanupPlan = nil
         cleanupMessage = nil
+        gradleCacheWaiting = false
         guard hasExecutableSelection else { return }
-        runCleanup { try $0.preview() } finished: { plan in
-            if plan.entries.isEmpty {
+        runCleanup { storage in
+            Result { try storage.preview() }
+        } finished: { result in
+            switch result {
+            case let .success(plan) where !plan.entries.isEmpty:
+                self.cleanupPlan = plan
+            case .success:
                 self.selected.removeAll()
                 self.cleanupMessage = L("本次没有符合条件的构建缓存文件。")
-            } else {
-                self.cleanupPlan = plan
+            case let .failure(error):
+                self.gradleCacheWaiting = error is GradleCacheBusy
+                if !self.gradleCacheWaiting { self.selected.removeAll() }
+                self.cleanupMessage = error.localizedDescription
             }
         }
     }
@@ -885,6 +901,7 @@ final class ScanModel: ObservableObject {
     func scan(preservingCleanupMessages: Bool = false) {
         guard !running, !cleanupRunning else { return }
         cleanupPlan = nil
+        gradleCacheWaiting = false
         if preservingCleanupMessages {
             result = nil
         } else {

@@ -9,6 +9,10 @@ struct CleanupError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+struct GradleCacheBusy: LocalizedError {
+    var errorDescription: String? { L("Gradle 正持有缓存锁。锁释放后可以重新核对。") }
+}
+
 struct CleanupIdentity: Codable, Equatable {
     let device: Int32
     let inode: UInt64
@@ -530,7 +534,7 @@ struct CleanupStorage {
         // Gradle's Java FileChannel locks its state region starting at byte zero.
         var lock = flock(l_start: 0, l_len: 1, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
         guard fcntl(descriptor, F_SETLK, &lock) == 0 else {
-            if errno == EACCES || errno == EAGAIN { throw CleanupError(L("Gradle 正在使用构建缓存，结束构建后再试。")) }
+            if errno == EACCES || errno == EAGAIN { throw GradleCacheBusy() }
             throw failure(L("检查 Gradle 缓存锁"))
         }
         return try work(descriptor)

@@ -129,7 +129,7 @@ struct Panel: View {
                     } else if showingSpecialty {
                         specialtySection
                     }
-                    if let message = model.cleanupMessage {
+                    if let message = model.cleanupMessage, !model.gradleCacheWaiting || showingSpecialty {
                         Text(message).font(.system(size: 12)).foregroundStyle(muted)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10)
@@ -1318,7 +1318,7 @@ struct Panel: View {
     }
 
     private enum FooterAction {
-        case scan, rescan, cancelScan, review, move, history, trash, android
+        case scan, rescan, cancelScan, review, retryGradle, move, history, trash, android
 
         var label: (title: String, icon: String) {
             switch self {
@@ -1326,6 +1326,7 @@ struct Panel: View {
             case .rescan: return (L("重新扫描"), "arrow.clockwise")
             case .cancelScan: return (L("取消扫描"), "xmark")
             case .review: return (L("核对中…"), "arrow.clockwise")
+            case .retryGradle: return (L("重新核对"), "arrow.clockwise")
             case .move: return (L("清理中…"), "trash")
             case .history: return (L("处理中…"), "arrow.clockwise")
             case .trash: return (L("移到废纸篓"), "trash")
@@ -1341,6 +1342,7 @@ struct Panel: View {
         if model.cleanupRunning { return .review }
         if selectedAndroid != nil { return .android }
         if model.cleanupPlan != nil { return .trash }
+        if model.gradleCacheWaiting && !model.selected.isEmpty { return .retryGradle }
         if model.result != nil || model.error != nil || model.cleanupMessage != nil { return .rescan }
         return .scan
     }
@@ -1353,7 +1355,7 @@ struct Panel: View {
         switch action {
         case .review, .move, .history: available = false
         case .android: available = !model.developmentLoading
-        case .scan, .rescan, .cancelScan, .trash: available = true
+        case .scan, .rescan, .cancelScan, .trash, .retryGradle: available = true
         }
 
         return Button(role: action == .trash || action == .android ? .destructive : nil) {
@@ -1369,6 +1371,8 @@ struct Panel: View {
                 model.scan()
             case .cancelScan:
                 model.cancel()
+            case .retryGradle:
+                model.retryGradleCleanup()
             case .trash:
                 model.performCleanup()
             case .android:
