@@ -46,6 +46,24 @@ enum HomeScanCheck {
             try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -900)], ofItemAtPath: file.path)
         }
         precondition(ScanCategory.defaults == [.builds, .gradle, .archives, .caches])
+        let emptyImages = try AndroidSystemImages.scan(home: root, environment: [:])
+        precondition(emptyImages.count == 1 && emptyImages.first?.emptyResult == true)
+        let unknown = try AndroidSystemImages.scan(home: root, environment: ["ANDROID_HOME":"relative"])
+        precondition(unknown.first?.emptyResult != true)
+        for name in ["Downloads", "Desktop"] {
+            let folder = root.appendingPathComponent(name, isDirectory: true)
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            try data.write(to: folder.appendingPathComponent("Example.pkg"))
+        }
+        let downloads = try await HomeScan.inspect([.downloads], storage: store, project: nil, review: [], home: root)
+        precondition(downloads.files(for: .downloads).count == 1 && downloads.files(for: .desktop).isEmpty)
+        precondition(downloads.recommended.isEmpty && downloads.eligibleBytes > 0 && downloads.batch(downloads.recommended).bytes == 0 && downloads.discoveryIssues.isEmpty)
+        let selectedDownloads = downloads.batch(downloads.ids(for: .downloads))
+        precondition(selectedDownloads.count == 1 && selectedDownloads.bytes == downloads.eligibleBytes)
+        let desktop = try await HomeScan.inspect([.desktop], storage: store, project: nil, review: [], home: root)
+        precondition(desktop.files(for: .desktop).count == 1 && desktop.files(for: .downloads).isEmpty)
+        precondition(desktop.files(for: .archives).isEmpty && desktop.recommended.isEmpty)
+        print("PASS: Downloads and Desktop are opt-in, isolated and protect recent files")
         actor Updates {
             var values: [HomeScan.Progress] = []
             func append(_ value: HomeScan.Progress) { values.append(value) }

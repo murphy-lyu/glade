@@ -137,9 +137,9 @@ struct CleanupStorage {
                            eligibleBytes: entries.reduce(0) { $0 + $1.identity.allocated })
     }
 
-    func previewXcode(at output: URL) throws -> CleanupPlan {
+    func previewXcode(at output: URL, workspaceRoots: [URL]? = nil) throws -> CleanupPlan {
         guard let root = xcodeRoot, validXcodeSource(output),
-              let preview = try XcodeBuildArtifacts.preview(output: output, in: root) else {
+              let preview = try XcodeBuildArtifacts.preview(output: output, in: root, workspaceRoots: workspaceRoots) else {
             throw CleanupError(L("无法核实此 Xcode 编译目录或工程归属。"))
         }
         let directory = try openDirectory(output)
@@ -703,7 +703,7 @@ struct CleanupStorage {
         return info
     }
 
-    private func openRegular(_ parent: Int32, _ name: String, write: Bool) throws -> Int32 {
+    private func openRegular(_ parent: Int32, _ name: String, write: Bool, allowGroupWrite: Bool = false) throws -> Int32 {
         var named = stat()
         guard fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
               named.st_mode & S_IFMT == S_IFREG, named.st_flags & UInt32(SF_DATALESS) == 0 else {
@@ -712,7 +712,7 @@ struct CleanupStorage {
         let descriptor = openat(parent, name, (write ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else { throw failure(L("打开文件 %@", String(describing: name))) }
         do {
-            let opened = try regularInfo(descriptor)
+            let opened = try regularInfo(descriptor, allowGroupWrite: allowGroupWrite)
             guard opened.st_dev == named.st_dev, opened.st_ino == named.st_ino else {
                 throw CleanupError(L("打开文件时身份发生变化。"))
             }
@@ -723,10 +723,10 @@ struct CleanupStorage {
         }
     }
 
-    private func regularInfo(_ descriptor: Int32) throws -> stat {
+    private func regularInfo(_ descriptor: Int32, allowGroupWrite: Bool = false) throws -> stat {
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_mode & 0o7022 == 0, info.st_nlink == 1, info.st_uid == geteuid(),
+              info.st_mode & (allowGroupWrite ? 0o7002 : 0o7022) == 0, info.st_nlink == 1, info.st_uid == geteuid(),
               info.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND | SF_RESTRICTED) == 0 else {
             throw CleanupError(L("文件类型、归属或保护状态不符合清理要求。"))
         }
@@ -817,26 +817,34 @@ extension CleanupStorage {
              usesSystemTrash: usesSystemTrash)
     }
 
-    func specialtySnapshot(_ url: URL, kind: SpecialtyKind) throws -> SpecialtyArtifact {
+    func specialtySnapshot(_ url: URL, kind: SpecialtyKind, manualRoot: URL? = nil) throws -> SpecialtyArtifact {
         let parentURL = url.deletingLastPathComponent()
         let parent = try openDirectory(parentURL)
         defer { close(parent) }
         let parentIdentity = CleanupIdentity(try directoryInfo(parent, privateDirectory: false))
         let format = kind == .xcodeCache ? url.lastPathComponent : ""
         let (identity, signature, bytes) = try specialtySignature(parent, name: url.lastPathComponent,
-                                                                  format: format, device: parentIdentity.device)
+                                                                  format: format, device: parentIdentity.device, digest: kind.isDownload,
+                                                                  allowGroupWrite: DownloadAudit.manualInstaller(url, kind: kind, root: manualRoot))
         guard currentPath(parent, at: parentURL) else { throw specialtyChanged() }
         return .init(url: url, kind: kind, identity: identity, parent: parentIdentity, fingerprint: signature, bytes: bytes)
     }
 
     func moveSpecialty(_ artifacts: [SpecialtyArtifact],
-                       busy: (SpecialtyArtifact) throws -> Bool = SpecialtyInspection.inUse) throws -> UUID {
+                       busy override: ((SpecialtyArtifact) throws -> Bool)? = nil) throws -> UUID {
         guard (1...24).contains(artifacts.count), Set(artifacts.map(\.id)).count == artifacts.count,
               !artifacts.contains(where: { item in artifacts.contains { $0.id.hasPrefix(item.id + "/") } }) else {
             throw specialtyChanged()
         }
+        // One preflight for the batch, then a fresh per-file probe immediately before rename.
+        let busy = override ?? SpecialtyInspection.inUse
+        if override == nil {
+            let downloads = artifacts.filter { $0.kind.isDownload }.map(\.url)
+            guard try SpecialtyInspection.busyDownloads(downloads).isEmpty else { throw specialtyChanged() }
+        }
         for artifact in artifacts {
-            guard try !busy(artifact), try sameSpecialtySource(artifact) else { throw specialtyChanged() }
+            guard !artifacts.contains(where: { $0.id == artifact.download?.keeper?.path }),
+                  try ((override == nil && artifact.kind.isDownload) || !busy(artifact)), DownloadAudit.validate(artifact), try sameSpecialtySource(artifact) else { throw specialtyChanged() }
         }
 
         let directory = try openJournal()
@@ -860,12 +868,13 @@ extension CleanupStorage {
             defer { close(parent) }
             let leaf = artifact.url.lastPathComponent
             let target = String(index)
-            guard try !busy(artifact),
+            guard try ((override == nil && artifact.kind.isDownload) || !busy(artifact)),
                   artifact.parent.sameObject(as: CleanupIdentity(try directoryInfo(parent, privateDirectory: false))),
                   currentPath(parent, at: parentURL),
                   currentObject(stage, under: directory, name: name),
                   try specialtyMatches(artifact, in: parent, name: leaf, moved: false),
-                  try (artifact.kind != .xcodeCache || !busy(artifact)),
+                  DownloadAudit.validate(artifact),
+                  try (!(artifact.kind.isDownload || artifact.kind == .xcodeCache) || !busy(artifact)),
                   move(leaf, from: parent, to: stage, as: target) else { throw specialtyChanged() }
             guard (try? specialtyMatches(artifact, in: stage, name: target, moved: true)) == true else {
                 _ = move(target, from: stage, to: parent, as: leaf)
@@ -900,11 +909,11 @@ extension CleanupStorage {
             for (index, artifact) in batch.artifacts.enumerated() {
                 if let location, specialtyNamedIdentity(artifact, in: location.fd, name: String(index)) {
                     remaining += 1
-                } else if let parent = try? openDirectory(artifact.url.deletingLastPathComponent()) {
+                } else if let data = try? readRecord(id.uuidString + "-\(index).restore", in: directory),
+                          (try? JSONDecoder().decode(Bool.self, from: data)) == true,
+                          let parent = try? openDirectory(artifact.url.deletingLastPathComponent()) {
                     defer { close(parent) }
-                    if specialtyNamedIdentity(artifact, in: parent, name: artifact.url.lastPathComponent),
-                       let data = try? readRecord(id.uuidString + "-\(index).restore", in: directory),
-                       try JSONDecoder().decode(Bool.self, from: data) {
+                    if specialtyNamedIdentity(artifact, in: parent, name: artifact.url.lastPathComponent) {
                         restored += 1
                     }
                 }
@@ -983,7 +992,7 @@ extension CleanupStorage {
     }
 
     private func sameSpecialtySource(_ artifact: SpecialtyArtifact) throws -> Bool {
-        let current = try specialtySnapshot(artifact.url, kind: artifact.kind)
+        let current = try specialtySnapshot(artifact.url, kind: artifact.kind, manualRoot: artifact.manualDownloadRoot)
         return current.identity == artifact.identity && current.parent.sameObject(as: artifact.parent)
             && current.fingerprint == artifact.fingerprint && current.bytes == artifact.bytes
     }
@@ -998,19 +1007,22 @@ extension CleanupStorage {
                                   name: String, moved: Bool) throws -> Bool {
         let format = artifact.kind == .xcodeCache ? artifact.url.lastPathComponent : ""
         let (identity, signature, bytes) = try specialtySignature(parent, name: name, format: format,
-                                                                  device: artifact.identity.device)
+                                                                  device: artifact.identity.device, digest: artifact.kind.isDownload,
+                                                                  allowGroupWrite: DownloadAudit.manualInstaller(artifact.url, kind: artifact.kind, root: artifact.manualDownloadRoot))
         return (moved ? artifact.identity.matchesMovedFile(identity) : artifact.identity == identity)
             && signature == artifact.fingerprint && bytes == artifact.bytes
     }
 
     private func specialtySignature(_ parent: Int32, name: String, format: String,
-                                    device: Int32) throws -> (CleanupIdentity, String, Int64) {
+                                    device: Int32, digest: Bool, allowGroupWrite: Bool) throws -> (CleanupIdentity, String, Int64) {
         if format.isEmpty {
-            let fd = try openRegular(parent, name, write: false)
+            let fd = try openRegular(parent, name, write: false, allowGroupWrite: allowGroupWrite)
             defer { close(fd) }
-            let identity = CleanupIdentity(try regularInfo(fd))
+            let identity = CleanupIdentity(try regularInfo(fd, allowGroupWrite: allowGroupWrite))
             guard identity.device == device, currentObject(fd, under: parent, name: name) else { throw specialtyChanged() }
-            return (identity, "", identity.allocated)
+            let fingerprint = digest ? try DownloadAudit.hash(fd) : ""
+            guard CleanupIdentity(try regularInfo(fd, allowGroupWrite: allowGroupWrite)) == identity else { throw specialtyChanged() }
+            return (identity, fingerprint, identity.allocated)
         }
         guard SpecialtyKind.cacheNames.contains(format) else { throw specialtyChanged() }
         let root = try childDirectory(parent, name)

@@ -8,6 +8,7 @@ struct GitRepository: Identifiable, Sendable {
 }
 
 struct GitRepositoryInventory: Sendable {
+    static let backgroundLocations = ["Developer", "IdeaProjects", "Projects"]
     static let searchLocations = ["Developer", "Documents/Projects", "IdeaProjects", "Projects"]
     var repositories: [GitRepository] = []
     var limited = false

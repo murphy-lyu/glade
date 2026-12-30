@@ -157,9 +157,11 @@ enum AndroidSystemImages {
         }
         try Task.checkCancellation()
         if rows.isEmpty {
-            return [status(defaultSDK.appendingPathComponent("system-images"),
+            var empty = status(defaultSDK.appendingPathComponent("system-images"),
                            foundReadableRoot ? L("未找到已安装的 Android 系统镜像") : L("未找到 Android 系统镜像目录"),
-                           references.complete ? L("没有可预览的系统镜像，保留所有 AVD 设备数据") : L("AVD 引用核对不完整，保留所有设备数据"))]
+                           references.complete ? L("没有可预览的系统镜像，保留所有 AVD 设备数据") : L("AVD 引用核对不完整，保留所有设备数据"))
+            empty.emptyResult = references.complete
+            return [empty]
         }
         return rows.sorted { $0.path < $1.path }
     }

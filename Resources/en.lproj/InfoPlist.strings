@@ -1,0 +1,3 @@
+"NSDownloadsFolderUsageDescription" = "Scan Downloads and move selected files to the Trash.";
+"NSDesktopFolderUsageDescription" = "Scan Desktop installers and archives and move selected files to the Trash.";
+"NSDocumentsFolderUsageDescription" = "Show development projects in Documents and measure their disk usage.";

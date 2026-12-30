@@ -433,6 +433,7 @@ private struct ScheduledChecksSettings: View {
                     .padding(.horizontal, 9).padding(.vertical, 5)
                     .background(control, in: RoundedRectangle(cornerRadius: 5))
             }
+            Text(L("仅在手动查看项目时检查「文稿」中的项目。")).font(.system(size: 11.5)).foregroundStyle(muted)
             if let snapshot = checks.snapshot {
                 let current = snapshot.checkedAt.formatted(date: .abbreviated, time: .shortened)
                 let period = snapshot.previousCheckedAt.map {

@@ -688,12 +688,30 @@ final class ScanModel: ObservableObject {
         error = nil
     }
 
+    var allScopeSelected: Bool { scope.count == ScanCategory.allCases.count }
+
+    func toggleAllScope() {
+        setScope(allScopeSelected ? [] : Set(ScanCategory.allCases))
+    }
+
     func toggleScope(_ category: ScanCategory) {
+        setScope(scope.symmetricDifference([category]))
+    }
+
+    private func setScope(_ categories: Set<ScanCategory>) {
         guard report == nil, !running, !cleanupRunning, !specialtyReadOnly else { return }
-        if !scope.insert(category).inserted { scope.remove(category) }
+        scope = categories
         defaults.set(scope.map(\.rawValue).sorted(), forKey: ScanCategory.key)
         cleanupMessage = nil
         error = nil
+    }
+
+    func retainDownload(_ url: URL) {
+        guard !running, !cleanupRunning, !specialtyReadOnly, var current = report else { return }
+        let changed = current.retainDownload(url)
+        guard !changed.isEmpty else { return }
+        selection.subtract(changed)
+        report = current
     }
 
     func toggleSelection(_ ids: Set<String>) {

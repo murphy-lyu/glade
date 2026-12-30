@@ -165,11 +165,12 @@ struct Panel: View {
 
     private func metrics(_ report: HomeScan) -> some View {
         let batch = model.homeSelection
+        let manual = report.artifacts.contains { $0.kind.isDownload && $0.selectable != nil && !$0.recommended }
         let detail = batch.systemItems.isEmpty
-            ? L("已通过安全核对")
+            ? (manual ? L("含需手动确认的文件") : L("已通过安全核对"))
             : L("含已选系统组件")
         return HStack(spacing: 0) {
-            specialtyMetric(L("可清理总量"), sizeText(report.eligibleBytes + batch.systemBytes), detail)
+            specialtyMetric(L("可清理总量"), sizeText(report.eligibleBytes + batch.systemBytes), report.discoveryIssues.isEmpty ? detail : L("部分扫描结果不可用"))
             Rectangle().fill(line).frame(width: 1, height: 43)
             specialtyMetric(L("本批大小"), sizeText(batch.bytes), L("本批已选 %@ 项", batch.count.formatted()))
             Rectangle().fill(line).frame(width: 1, height: 43)
@@ -202,7 +203,11 @@ struct Panel: View {
                     } label: { Label(L("修改扫描范围"), systemImage: "slider.horizontal.3") }
                     .buttonStyle(.plain).disabled(model.cleanupRunning)
                 } else if !model.specialtyReadOnly {
-                    Text(L("已选 %@ 类", model.scope.count.formatted()))
+                    checkBox(label: L("全选"), checked: model.allScopeSelected,
+                             partial: !model.scope.isEmpty && !model.allScopeSelected,
+                             showLabel: true, disabled: model.running || model.cleanupRunning) {
+                        model.toggleAllScope()
+                    }
                 }
             }.font(.system(size: 12)).foregroundStyle(muted).padding(.horizontal, 10).frame(height: 32)
             ForEach(ScanCategory.allCases) { category in
@@ -233,6 +238,7 @@ struct Panel: View {
         let report = model.report
         let ids = report?.ids(for: category) ?? []
         let checked = report == nil ? model.scope.contains(category) : !ids.isEmpty && ids.isSubset(of: model.selection)
+        let partial = !checked && !ids.isDisjoint(with: model.selection)
         let bytes = report?.eligible(category) ?? 0
         let removable = model.developmentItems?.filter(\.runtimeSelectable).compactMap(\.bytes).reduce(0, +) ?? 0
         let inspected = model.developmentItems?.filter { $0.kind == category.developmentKind }.compactMap(\.bytes).reduce(0, +) ?? 0
@@ -250,22 +256,20 @@ struct Panel: View {
                     Text(category.title).font(.system(size: 14, weight: .medium))
                     Spacer()
                     if let report {
-                        if !ids.isEmpty { Text(sizeText(bytes)).monospacedDigit() }
-                        else if report.notices[category] != nil { Text(category == .gradle && report.gradleBusy ? L("缓存占用中") : L("查看原因")) }
+                        if !ids.isEmpty || bytes > 0 {
+                            Text(sizeText(bytes)).monospacedDigit()
+                        } else if report.notices[category] != nil { Text(category == .gradle && report.gradleBusy ? L("缓存占用中") : L("查看原因")) }
                         else if category == .runtimes && removable > 0 {
                             Text(L("选择移除 · %@", sizeText(removable)))
                         } else if inspected > 0 { Text(L("保留 · %@", sizeText(inspected))) }
                         else if !report.files(for: category).isEmpty { Text(L("保留")) }
                         else { Text(L("无可清理项")) }
-                    } else if category == .archives {
-                        Text(L("清理前手动勾选"))
-                    } else if category == .runtimes || category == .images {
-                        Text(L("保留设备数据"))
                     }
                 }.frame(maxWidth: .infinity, minHeight: report == nil ? 41 : 35).contentShape(Rectangle())
             }.buttonStyle(.plain)
             if report == nil || !ids.isEmpty {
-                checkBox(label: category.title, checked: checked, disabled: model.cleanupRunning || model.specialtyReadOnly) {
+                checkBox(label: report != nil && category.userFolder ? L("全选%@中的可选文件", category.title) : category.title,
+                         checked: checked, partial: partial, disabled: model.cleanupRunning || model.specialtyReadOnly) {
                     if report == nil { model.toggleScope(category) }
                     else { model.toggleSelection(ids) }
                 }
@@ -281,6 +285,8 @@ struct Panel: View {
         switch category {
         case .builds: symbol = "hammer"
         case .gradle: symbol = "shippingbox"
+        case .downloads: symbol = "arrow.down.circle"
+        case .desktop: symbol = "desktopcomputer"
         case .archives: symbol = "doc.zipper"
         case .caches: symbol = "square.stack.3d.up"
         case .runtimes: symbol = "iphone"
@@ -296,10 +302,12 @@ struct Panel: View {
     private func categoryDetails(_ category: ScanCategory, _ report: HomeScan) -> some View {
         let plans = report.plans(for: category)
         let rows = report.files(for: category)
-        let items = (model.developmentItems ?? []).filter { $0.kind == category.developmentKind }
+        let items = (model.developmentItems ?? []).filter { $0.kind == category.developmentKind && $0.emptyResult != true }
         return VStack(alignment: .leading, spacing: 6) {
             if let notice = report.notices[category] { Text(notice) }
-            if plans.isEmpty && rows.isEmpty && items.isEmpty && report.notices[category] == nil { Text(L("未发现条目")) }
+            if plans.isEmpty && rows.isEmpty && items.isEmpty && report.notices[category] == nil {
+                Text(L("未发现条目")).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+            }
             ForEach(plans) { plan in
                 HStack {
                     Text(displayPath(plan.source)).lineLimit(1).truncationMode(.middle).help(plan.source.path)
@@ -315,15 +323,34 @@ struct Panel: View {
                 }
                 cleanupDetails(plan)
             }
-            ForEach(rows) { row in specialtyRow([row]) }
+            if category.userFolder {
+                ForEach([L("推荐清理"), L("可选清理"), L("建议保留")], id: \.self) { label in
+                    let group = rows.filter { row in
+                        label == (row.artifact == nil ? L("建议保留") : row.recommended ? L("推荐清理") : L("可选清理"))
+                    }
+                    if !group.isEmpty {
+                        HStack {
+                            Text(label + " · " + group.count.formatted()).fontWeight(.semibold)
+                            if group.contains(where: { $0.manualArtifact != nil }) {
+                                Text(L("默认不选，分类全选时包含")).font(.system(size: 11))
+                            }
+                        }.padding(.top, 6)
+                        LazyVStack(spacing: 0) {
+                            ForEach(group) { row in specialtyRow([row]) }
+                        }
+                    }
+                }
+            } else {
+                ForEach(rows) { row in specialtyRow([row]) }
+            }
             ForEach(items.filter { item in !plans.contains { $0.source.path == item.path } }) { developmentCleanupRow($0) }
         }.font(.system(size: 12)).foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12).padding(.bottom, 8)
+            .padding(.horizontal, 10).padding(.bottom, 8)
     }
 
     private func specialtyRow(_ group: [SpecialtyCandidate]) -> some View {
         let first = group[0]
-        let eligible = group.allSatisfy { $0.artifact != nil }
+        let eligible = group.allSatisfy { $0.selectable != nil }
         let selected = group.allSatisfy { model.selection.contains($0.id) }
         let detail = group.first(where: { $0.artifact == nil })?.reason ?? first.reason
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -332,28 +359,34 @@ struct Panel: View {
             guard first.url.path.hasPrefix(prefix) else { return nil }
             return first.url.path.dropFirst(prefix.count).split(separator: "/").first.map(String.init)
         }.first
-        let title = project.map { $0 + " · " + first.kind.title } ?? first.kind.title
+        let title = first.kind.isDownload ? first.url.lastPathComponent : (project.map { $0 + " · " + first.kind.title } ?? first.kind.title)
         return VStack(spacing: 0) {
             rule
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 13, weight: .semibold))
-                    Text(displayPath(first.url)).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                    Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                    if !first.kind.isDownload {
+                        Text(displayPath(first.url)).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                    } else if let root = first.selectable?.download?.root, first.url.deletingLastPathComponent().path != root.path {
+                        Text(displayPath(first.url.deletingLastPathComponent())).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                    }
                     Text(detail).font(.system(size: 11)).foregroundStyle(muted)
+                    if first.artifact?.download?.keeper != nil {
+                        Button(L("改为保留此份")) { model.retainDownload(first.url) }
+                            .buttonStyle(.plain).disabled(model.cleanupRunning).underline()
+                    }
                 }
                 Spacer()
                 Text(sizeText(group.reduce(0) { $0 + $1.bytes }))
                     .font(.system(size: 12)).foregroundStyle(muted).monospacedDigit()
                 if eligible {
-                    Toggle(L("选择 %@ 清理", first.kind.title), isOn: Binding(
-                        get: { selected }, set: { _ in model.toggleSelection(Set(group.map(\.id))) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.checkbox)
-                    .disabled(model.cleanupRunning)
+                    checkBox(label: L("选择 %@ 清理", title), checked: selected,
+                             disabled: model.cleanupRunning || model.specialtyReadOnly) {
+                        model.toggleSelection(Set(group.map(\.id)))
+                    }
                 }
             }
-            .padding(.horizontal, 10).padding(.vertical, 9)
+            .padding(.leading, 12).padding(.vertical, 9)
             .help(group.map { $0.url.path }.joined(separator: "\n"))
         }
     }
@@ -379,7 +412,7 @@ struct Panel: View {
                     }
             }.frame(height: 3).padding(.vertical, 14)
             ForEach(categories) { category in
-                scanProgressRow(category, state)
+                scanProgressRow(category, state, height: min(46, 288 / CGFloat(max(1, categories.count))))
                 if category != categories.last { rule }
             }
             Label(L("只读扫描"), systemImage: "lock")
@@ -388,7 +421,7 @@ struct Panel: View {
         }
     }
 
-    private func scanProgressRow(_ category: ScanCategory, _ state: HomeScan.Progress) -> some View {
+    private func scanProgressRow(_ category: ScanCategory, _ state: HomeScan.Progress, height: CGFloat) -> some View {
         let active = state.active == category
         let complete = state.completed.contains(category)
         let bytes = state.snapshot.eligible(category)
@@ -400,7 +433,8 @@ struct Panel: View {
             Spacer()
             if active {
                 Text(L("正在核对"))
-                ProgressView().controlSize(.small).tint(accent).opacity(reduceMotion ? 0 : 1)
+                if reduceMotion { Image(systemName: "hourglass") }
+                else { ProgressView().controlSize(.small).tint(accent) }
             } else if complete {
                 if state.snapshot.notices[category] != nil {
                     Text(category == .gradle && state.snapshot.gradleBusy ? L("缓存占用中") : L("需核对"))
@@ -413,7 +447,7 @@ struct Panel: View {
         }
         .font(.system(size: 12)).monospacedDigit()
         .foregroundStyle(active || complete ? primaryText : muted)
-        .padding(.horizontal, 10).frame(height: 46)
+        .padding(.horizontal, 10).frame(height: height)
         .background(active ? surface : Color.clear, in: RoundedRectangle(cornerRadius: 8))
         .accessibilityElement(children: .combine)
     }
@@ -838,16 +872,20 @@ struct Panel: View {
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(line) }
     }
 
-    private func checkBox(label: String, checked: Bool, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+    private func checkBox(label: String, checked: Bool, partial: Bool = false,
+                          showLabel: Bool = false, disabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 4).fill(checked ? accent : .clear)
-                RoundedRectangle(cornerRadius: 4).strokeBorder(checked ? accent.opacity(0.42) : muted.opacity(0.52))
-                if checked { Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(accentInk) }
-            }.frame(width: 16, height: 16).frame(width: 22, height: 25).contentShape(Rectangle())
+            HStack(spacing: 6) {
+                if showLabel { Text(label) }
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4).fill(checked || partial ? accent : .clear)
+                    RoundedRectangle(cornerRadius: 4).strokeBorder(checked || partial ? accent.opacity(0.42) : muted.opacity(0.52))
+                    if checked || partial { Image(systemName: partial ? "minus" : "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(accentInk) }
+                }.frame(width: 16, height: 16).frame(width: 22, height: 25)
+            }.contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(disabled)
             .opacity(disabled ? 0.35 : 1)
-            .accessibilityLabel(label).accessibilityValue(checked ? L("已选") : L("未选"))
+            .accessibilityLabel(label).accessibilityValue(partial ? L("部分已选") : checked ? L("已选") : L("未选"))
     }
 
     private var protected: some View {
@@ -1247,7 +1285,7 @@ struct Panel: View {
             }
         } label: {
             HStack(spacing: 9) {
-                Text(label.title)
+                Text(label.title).lineLimit(1).minimumScaleFactor(0.8)
                 Image(systemName: label.icon).font(.system(size: 14, weight: .semibold))
                     .accessibilityHidden(true)
             }.font(.system(size: 16, weight: .semibold)).foregroundStyle(accentInk)
@@ -1271,6 +1309,7 @@ struct Panel: View {
         if model.specialtyReadOnly { return L("真实文件保留原位") }
         if model.scope.isEmpty { return L("请至少选择一类") }
         guard let report = model.report else { return L("已选 %@ 类", model.scope.count.formatted()) }
+        if !report.discoveryIssues.isEmpty { return L("部分扫描结果不可用") }
         if report.gradleBusy { return L("缓存占用中") }
         if !report.notices.isEmpty { return L("部分项目未通过核对，请展开查看") }
         return report.eligibleBytes > 0 ? L("未选择要清理的文件") : L("无可清理项")

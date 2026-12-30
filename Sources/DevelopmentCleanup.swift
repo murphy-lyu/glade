@@ -27,6 +27,7 @@ struct DevelopmentCleanupItem: Codable, Identifiable, Sendable {
     var androidRecoverySource: AndroidImageCatalog.Archive? = nil
     var appleRuntime: AppleSimulatorRuntimes.PreviewIdentity? = nil
 
+    var emptyResult: Bool? = nil
     var simulatorCount: Int? = nil
     var runtimeDownloadBytes: Int64? = nil
     var runtimeSelectable: Bool {
@@ -86,7 +87,7 @@ enum XcodeBuildArtifacts {
         return try scan(root: root)
     }
 
-    static func scan(root: URL) throws -> [DevelopmentCleanupItem] {
+    static func scan(root: URL, workspaceRoots: [URL]? = nil) throws -> [DevelopmentCleanupItem] {
         guard try hasLocalRoot(root) else { return [] }
         let files = FileManager.default
         var items: [DevelopmentCleanupItem] = []
@@ -98,7 +99,7 @@ enum XcodeBuildArtifacts {
             let build = derived.appendingPathComponent("Build", isDirectory: true)
             let output = build.appendingPathComponent("Intermediates.noindex", isDirectory: true)
             let metadata = derived.appendingPathComponent("info.plist")
-            let workspace = workspacePath(from: metadata)
+            let workspace = workspacePath(from: metadata, allowed: workspaceRoots)
             let title = workspace?.deletingPathExtension().lastPathComponent ?? derived.lastPathComponent
             if !hasLocalOutput(output, in: build) {
                 items.append(DevelopmentCleanupItem(kind: .xcodeBuild, title: title,
@@ -118,13 +119,13 @@ enum XcodeBuildArtifacts {
         return items
     }
 
-    static func preview(output: URL, in root: URL) throws -> (workspace: URL, files: [XcodeBuildPreview.File])? {
+    static func preview(output: URL, in root: URL, workspaceRoots: [URL]? = nil) throws -> (workspace: URL, files: [XcodeBuildPreview.File])? {
         let build = output.deletingLastPathComponent()
         let derived = build.deletingLastPathComponent()
         guard output.lastPathComponent == "Intermediates.noindex", build.lastPathComponent == "Build",
               derived.deletingLastPathComponent().path == root.path,
               try hasLocalRoot(root), isLocalDirectory(derived), hasLocalOutput(output, in: build),
-              let workspace = verifiedWorkspace(for: output),
+              let workspace = verifiedWorkspace(for: output, allowed: workspaceRoots),
               let preview = try inspect(output) else { return nil }
         return (workspace, preview.files)
     }
@@ -151,13 +152,21 @@ enum XcodeBuildArtifacts {
             && info.st_flags & UInt32(SF_DATALESS) == 0
     }
 
-    private static func workspacePath(from url: URL) -> URL? {
+    private static func workspacePath(from url: URL, allowed: [URL]?) -> URL? {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               info.st_size > 0, info.st_size < 65_536, info.st_flags & UInt32(SF_DATALESS) == 0,
               let data = try? Data(contentsOf: url),
               let values = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
               let path = values["WorkspacePath"] as? String, path.hasPrefix("/") else { return nil }
+        // Do not resolve or stat arbitrary paths from Xcode metadata during a scheduled check.
+        if let allowed {
+            guard allowed.contains(where: { path.hasPrefix($0.path + "/") }),
+                  !path.split(separator: "/").contains("..") else { return nil }
+            let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            close(fd)
+        }
         let workspace = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath()
         guard isLocalDirectory(workspace) else { return nil }
         if ["xcworkspace", "xcodeproj"].contains(workspace.pathExtension) { return workspace }
@@ -204,9 +213,9 @@ enum XcodeBuildArtifacts {
         return XcodeBuildPreview(files: files.sorted { $0.relativePath < $1.relativePath })
     }
 
-    static func verifiedWorkspace(for output: URL) -> URL? {
+    static func verifiedWorkspace(for output: URL, allowed: [URL]? = nil) -> URL? {
         let derived = output.deletingLastPathComponent().deletingLastPathComponent()
-        guard let workspace = workspacePath(from: derived.appendingPathComponent("info.plist")),
+        guard let workspace = workspacePath(from: derived.appendingPathComponent("info.plist"), allowed: allowed),
               !workspace.path.hasPrefix(derived.path + "/"), workspace.path != derived.path else { return nil }
         return workspace
     }

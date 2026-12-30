@@ -2,8 +2,11 @@ import Foundation
 
 let fm = FileManager.default
 let objectHeader = Data([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0])
-let root = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath()
+// Foundation can shorten /private/var back to /var, which O_NOFOLLOW_ANY rejects.
+let tempPath = realpath(NSTemporaryDirectory(), nil)!
+let root = URL(fileURLWithPath: String(cString: tempPath), isDirectory: true)
     .appendingPathComponent("glade-derived-data-check-\(UUID())", isDirectory: true)
+free(tempPath)
 try fm.createDirectory(at: root, withIntermediateDirectories: false)
 defer { try? fm.removeItem(at: root) }
 
@@ -23,6 +26,8 @@ func createProject(_ name: String, metadata: Bool = true) throws -> URL {
 }
 
 let known = try createProject("Known")
+precondition(XcodeBuildArtifacts.verifiedWorkspace(for: known, allowed: [root]) != nil)
+precondition(XcodeBuildArtifacts.verifiedWorkspace(for: known, allowed: [root.appendingPathComponent("Developer")]) == nil)
 try Data("ordinary file with an object extension".utf8).write(to: known.appendingPathComponent("Keep.o"))
 try objectHeader.write(to: known.appendingPathComponent("Shared.o"))
 try fm.linkItem(at: known.appendingPathComponent("Shared.o"), to: root.appendingPathComponent("Shared.o"))
@@ -33,7 +38,8 @@ let linkedOutput = try createProject("HasLink")
 try fm.createSymbolicLink(at: linkedOutput.appendingPathComponent("File.o"),
                           withDestinationURL: protectedOutput.appendingPathComponent("Example.o"))
 
-let results = try XcodeBuildArtifacts.scan(root: root.appendingPathComponent("DerivedData", isDirectory: true))
+// The foreground scanner takes Foundation-normalized roots, just like the app.
+let results = try XcodeBuildArtifacts.scan(root: root.appendingPathComponent("DerivedData", isDirectory: true).resolvingSymlinksInPath())
 precondition(results.count == 4)
 precondition(results.filter(\.canPreview).map(\.title) == ["Known"], "\(results.map { ($0.title, $0.canPreview, $0.path) })")
 precondition(results.first(where: { $0.title == "Known" })?.xcodePreview?.files.map(\.relativePath) == ["Example.o"])

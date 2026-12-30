@@ -4,11 +4,17 @@ import Foundation
 
 enum SpecialtyKind: String, Codable, Sendable {
     case ndk27, ndk25, android35, xcodeCache
+    case installer, testPackage, downloadArchive
+
+    var isDownload: Bool { self == .installer || self == .testPackage || self == .downloadArchive }
 
     static let cacheNames = ["SDKExplicitPrecompiledModules", "SDKStatCaches.noindex", "ModuleCache.noindex", "Index.noindex"]
 
     var title: String {
         switch self {
+        case .installer: return L("软件安装包")
+        case .testPackage: return L("测试安装包")
+        case .downloadArchive: return L("下载压缩包")
         case .ndk27: return L("NDK r27 下载包")
         case .ndk25: return L("NDK r25b 下载包")
         case .android35: return L("Android 35 系统镜像下载包")
@@ -31,7 +37,7 @@ enum SpecialtyKind: String, Codable, Sendable {
         case .android35:
             (path, size, hash) = ("sys-img/google_apis/arm64-v8a-35_r09.zip", 1_778_933_980,
                 "d2e7c6076e5df54d3677605a324daf9edf813b2808c216bdb1687f6b2b6aed99")
-        case .xcodeCache: return nil
+        case .xcodeCache, .installer, .testPackage, .downloadArchive: return nil
         }
         return .init(url: URL(string: "https://dl.google.com/android/repository/" + path)!, size: size, checksum: hash)
     }
@@ -42,6 +48,7 @@ struct SpecialtyArtifact: Codable, Identifiable, Equatable, Sendable {
     let kind: SpecialtyKind
     let identity: CleanupIdentity
     let parent: CleanupIdentity
+    var download: DownloadProof? = nil
     let fingerprint: String
     let bytes: Int64
     var id: String { url.path }
@@ -71,6 +78,12 @@ struct SpecialtyCandidate: Identifiable, Sendable {
     let bytes: Int64
     let artifact: SpecialtyArtifact?
     let reason: String
+    // Never included in recommendations or category-wide selection.
+    var manualArtifact: SpecialtyArtifact? = nil
+    var selectable: SpecialtyArtifact? { artifact ?? manualArtifact }
+    var retainedCopy: SpecialtyArtifact? = nil
+    var recommended = false
+    var desktop = false
     var id: String { url.path }
 }
 
@@ -144,7 +157,7 @@ enum SpecialtyInspection {
         let archiveSizes = Set([SpecialtyKind.ndk27, .ndk25, .android35].compactMap { $0.archive?.size })
         // Automatic discovery stays outside macOS-protected user folders.
         // An explicitly opened project can still contribute its own directory.
-        let roots = ["Developer", "IdeaProjects", "Projects"].map { home.appendingPathComponent($0, isDirectory: true) }
+        let roots = GitRepositoryInventory.backgroundLocations.map { home.appendingPathComponent($0, isDirectory: true) }
         var issues: [String: String] = [:]
         var visited = Set<String>()
         var found: [URL: Int64] = [:]
@@ -269,7 +282,43 @@ enum SpecialtyInspection {
                 .map { $0.isDirectory == true && $0.isSymbolicLink != true } == true
     }
 
+    // A single lsof pass covers idle files. Split only groups containing an open handle.
+    static func busyDownloads(_ urls: [URL]) throws -> Set<String> {
+        var busy = Set<String>()
+        func probe(_ group: ArraySlice<URL>) throws {
+            try Task.checkCancellation()
+            guard !group.isEmpty else { return }
+            let handles = try checkedCommand("/usr/sbin/lsof", ["-nP","-t","--"] + group.map(\.path),
+                                             acceptsNoMatches: true)
+            if handles.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
+            if group.count == 1 { busy.insert(group.first!.path); return }
+            try probe(group.prefix(group.count / 2))
+            try probe(group.dropFirst(group.count / 2))
+        }
+        try probe(urls[...])
+        let disks = urls.filter { ["dmg","iso"].contains($0.pathExtension.lowercased()) }
+        if !disks.isEmpty {
+            do {
+                let xml = try checkedCommand("/usr/bin/hdiutil", ["info","-plist"], acceptsNoMatches: false)
+                guard let plist = try PropertyListSerialization.propertyList(from: Data(xml.utf8), format: nil) as? [String:Any],
+                      let images = plist["images"] as? [[String:Any]] else { throw CleanupError(L("无法完成占用检查，请稍后重试。")) }
+                for image in images {
+                    guard let path = image["image-path"] as? String else { throw CleanupError(L("无法完成占用检查，请稍后重试。")) }
+                    var info = stat()
+                    let known = stat(path, &info) == 0
+                    for disk in disks {
+                        var local = stat()
+                        if path == disk.path || lstat(disk.path, &local) != 0 ||
+                            (known && local.st_dev == info.st_dev && local.st_ino == info.st_ino) { busy.insert(disk.path) }
+                    }
+                }
+            } catch { busy.formUnion(disks.map(\.path)) }
+        }
+        return busy
+    }
+
     static func inUse(_ artifact: SpecialtyArtifact) throws -> Bool {
+        if artifact.kind.isDownload { return try busyDownloads([artifact.url]).contains(artifact.id) }
         if artifact.kind == .xcodeCache {
             if try hasOpenHandles(artifact) { return true }
             // An idle Xcode or a compiler for another project is not evidence of use.

@@ -269,7 +269,10 @@ enum AppleSimulatorRuntimes {
                                                 recommendation: L("保留：系统报告了映像，无法核对对应运行时和依赖设备。"),
                                                 canPreview: false))
         }
-        return items.isEmpty ? [notice(L("CoreSimulator 未报告已安装的运行时。"))] : items
+        if !items.isEmpty { return items }
+        var empty = notice(L("CoreSimulator 未报告已安装的运行时。"))
+        empty.emptyResult = true
+        return [empty]
     }
 
     private static func confirmShutdown(_ target: PreviewIdentity, count: Int?) throws {

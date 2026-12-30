@@ -74,7 +74,8 @@ enum ScheduledCheckCore {
     private static let entriesPerCheck = 3_000_000
 
     static func projectCheck(previous: ScheduledCheckSnapshot?, now: Date = .now) throws -> ScheduledCheckSnapshot {
-        let inventory = GitRepositoryInventory.scan(projectRoot: nil)
+        // A timer or wake event must not initiate a Documents permission prompt.
+        let inventory = GitRepositoryInventory.scan(projectRoot: nil, locations: GitRepositoryInventory.backgroundLocations)
         return try projectCheck(roots: inventory.repositories.map(\.root), previous: previous, now: now,
                                 inventoryLimited: inventory.limited)
     }
@@ -198,9 +199,12 @@ enum ScheduledCheckCore {
             if let gradle = try? storage.preview() { plans.append(gradle) }
         }
         try Task.checkCancellation()
+        let workspaceRoots = GitRepositoryInventory.backgroundLocations.map {
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent($0, isDirectory: true)
+        }
         guard (try? storage.xcodeIsBusy()) == false,
               let root = storage.xcodeRoot,
-              let findings = try? XcodeBuildArtifacts.scan(root: root) else { return plans }
+              let findings = try? XcodeBuildArtifacts.scan(root: root, workspaceRoots: workspaceRoots) else { return plans }
         let candidates = findings.filter { $0.canPreview }.sorted {
             ($0.bytes ?? 0) == ($1.bytes ?? 0) ? $0.path < $1.path : ($0.bytes ?? 0) > ($1.bytes ?? 0)
         }
@@ -209,7 +213,7 @@ enum ScheduledCheckCore {
         for item in candidates.prefix(2) {
             try Task.checkCancellation()
             guard (try? storage.xcodeIsBusy()) == false else { break }
-            if let plan = try? storage.previewXcode(at: URL(fileURLWithPath: item.path, isDirectory: true)) {
+            if let plan = try? storage.previewXcode(at: URL(fileURLWithPath: item.path, isDirectory: true), workspaceRoots: workspaceRoots) {
                 plans.append(plan)
             }
         }

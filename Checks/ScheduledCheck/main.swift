@@ -116,3 +116,7 @@ if !paths.isEmpty {
     precondition(live.growth.count == roots.count && !live.limited && live.growth.allSatisfy { !$0.partial })
     for item in live.growth { print("COMPLETE:", item.name, item.bytes, "allocated bytes") }
 }
+
+precondition(GitRepositoryInventory.searchLocations.contains("Documents/Projects"))
+precondition(Set(GitRepositoryInventory.backgroundLocations) == ["Developer","Projects","IdeaProjects"])
+print("PASS: no scheduled access to protected folders")
