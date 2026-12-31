@@ -24,6 +24,67 @@ private struct PanelBackdrop: NSViewRepresentable {
     func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
+// Keep the disclosure gutter separate from the text and selection columns.
+private enum OutlineMetrics {
+    static let edge: CGFloat = 10
+    static let gap: CGFloat = 10
+    static let arrow: CGFloat = 10
+    static let icon: CGFloat = 23
+    static let step = arrow + gap
+    static let detailInset: CGFloat = 4
+    static let childArrow: CGFloat = 8
+    static let childGap: CGFloat = 4
+    static let indent = childArrow + childGap
+    static let title = edge + step + icon + gap
+    static let selectionWidth: CGFloat = 22
+    static let selectionSlot = selectionWidth + gap
+    static let sectionChild: CGFloat = 8 + 25 + 12 + step
+}
+
+// A multiline label exports its title center through the nested stacks.
+private extension VerticalAlignment {
+    enum ResultTitle: AlignmentID {
+        static func defaultValue(in dimensions: ViewDimensions) -> CGFloat {
+            dimensions[VerticalAlignment.center]
+        }
+    }
+    static let resultTitle = VerticalAlignment(ResultTitle.self)
+}
+
+private struct ResultDisclosureLabel<Content: View>: View {
+    let expanded: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(alignment: .resultTitle, spacing: OutlineMetrics.childGap) {
+            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .frame(width: OutlineMetrics.childArrow, height: OutlineMetrics.childArrow)
+                .accessibilityHidden(true)
+            content()
+        }
+    }
+}
+
+private struct ResultDisclosureStyle: DisclosureGroupStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { configuration.isExpanded.toggle() } label: {
+                ResultDisclosureLabel(expanded: configuration.isExpanded) {
+                    configuration.label
+                }
+                .frame(maxWidth: .infinity, minHeight: 25, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(configuration.isExpanded ? L("已展开") : L("已收起"))
+            if configuration.isExpanded {
+                configuration.content.padding(.leading, 2 * OutlineMetrics.indent)
+            }
+        }
+    }
+}
+
 struct Panel: View {
     static let size = NSSize(width: 640, height: 560)
 
@@ -286,14 +347,14 @@ struct Panel: View {
         let bytes = report?.eligible(category) ?? 0
         let removable = model.developmentItems?.filter(\.runtimeSelectable).compactMap(\.bytes).reduce(0, +) ?? 0
         let inspected = model.developmentItems?.filter { $0.kind == category.developmentKind }.compactMap(\.bytes).reduce(0, +) ?? 0
-        return HStack(spacing: 10) {
+        return HStack(spacing: OutlineMetrics.gap) {
             Button {
                 if report == nil { model.toggleScope(category) }
                 else if !expanded.insert(category).inserted { expanded.remove(category) }
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: OutlineMetrics.gap) {
                     Image(systemName: (expanded.contains(category) != (category == .projects)) ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold)).frame(width: 10)
+                        .font(.system(size: 10, weight: .semibold)).frame(width: OutlineMetrics.arrow)
                         .opacity(report == nil || skipped ? 0 : 1).accessibilityHidden(true)
                     categoryIcon(category)
                     Text(category.title).font(.system(size: 14, weight: .medium))
@@ -331,10 +392,10 @@ struct Panel: View {
                     else { model.toggleSelection(ids) }
                 }
             } else if !skipped && category == .gradle && report?.gradleBusy == true {
-                Button { model.retryGradleCleanup() } label: { Image(systemName: "arrow.clockwise").frame(width: 22, height: 25) }
+                Button { model.retryGradleCleanup() } label: { Image(systemName: "arrow.clockwise").frame(width: OutlineMetrics.selectionWidth, height: 25) }
                     .buttonStyle(.plain).help(L("重新核对")).disabled(model.cleanupRunning)
-            } else { Color.clear.frame(width: 22, height: 1) }
-        }.font(.system(size: 12)).padding(.horizontal, 10)
+            } else { Color.clear.frame(width: OutlineMetrics.selectionWidth, height: 1) }
+        }.font(.system(size: 12)).padding(.horizontal, OutlineMetrics.edge)
             .foregroundStyle(skipped ? muted : primaryText)
     }
 
@@ -356,7 +417,7 @@ struct Panel: View {
         return Image(systemName: symbol)
             .symbolRenderingMode(.monochrome)
             .font(.system(size: 16, weight: .regular))
-            .frame(width: 23, height: 23)
+            .frame(width: OutlineMetrics.icon, height: OutlineMetrics.icon)
             .accessibilityHidden(true)
     }
 
@@ -365,14 +426,12 @@ struct Panel: View {
         let title = project.root.lastPathComponent
         let open = expandedProductIDs.contains(project.id)
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(spacing: OutlineMetrics.gap) {
                 Button {
                     if open { expandedProductIDs.remove(project.id) }
                     else { expandedProductIDs.insert(project.id) }
                 } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: open ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10, weight: .semibold)).frame(width: 10)
+                    ResultDisclosureLabel(expanded: open) {
                         Text(title).font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(primaryText).lineLimit(1).truncationMode(.middle)
                         if project.gitCheckFailed || project.incomplete {
@@ -383,7 +442,7 @@ struct Panel: View {
                     }.frame(minHeight: 35).contentShape(Rectangle())
                 }.buttonStyle(.plain).help(displayPath(project.root))
                 if project.products.isEmpty {
-                    Text(L("保留")).padding(.trailing, 32)
+                    Text(L("保留")).padding(.trailing, OutlineMetrics.selectionSlot)
                 } else {
                     productSelection(title, project.products).fontWeight(.semibold)
                 }
@@ -401,9 +460,16 @@ struct Panel: View {
                         }
                     }
                     projectRetention(project)
-                }.padding(.leading, 20).padding(.bottom, 8)
+                }
+                .padding(.leading, OutlineMetrics.indent)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(line).frame(width: 1).padding(.vertical, 3)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+                .padding(.leading, OutlineMetrics.indent)
+                .padding(.bottom, 8)
             }
-        }.padding(.leading, 10)
+        }
     }
 
     private func projectRetention(_ project: ProjectProducts) -> some View {
@@ -425,7 +491,7 @@ struct Panel: View {
     }
 
     private func projectProductToggle(_ title: String, _ files: [SpecialtyArtifact]) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: OutlineMetrics.gap) {
             Text(title).foregroundStyle(primaryText).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
             productSelection(title, files)
@@ -435,7 +501,7 @@ struct Panel: View {
     private func productSelection(_ title: String, _ files: [SpecialtyArtifact]) -> some View {
         let ids = Set(files.map(\.id))
         let checked = ids.isSubset(of: model.selection)
-        return HStack(spacing: 10) {
+        return HStack(spacing: OutlineMetrics.gap) {
             Text(sizeText(files.reduce(0) { $0 + $1.bytes })).monospacedDigit().fixedSize()
             checkBox(label: title, checked: checked,
                      partial: !checked && !ids.isDisjoint(with: model.selection),
@@ -453,13 +519,10 @@ struct Panel: View {
             if category == .projects && !report.projects.isEmpty {
                 LazyVStack(spacing: 0) {
                     ForEach(report.projects) { project in
-                        if project.id != report.projects.first?.id { rule.padding(.leading, 30) }
+                        if project.id != report.projects.first?.id { rule.padding(.leading, OutlineMetrics.indent) }
                         projectProductRows(project)
                     }
                 }
-                .padding(.trailing, 10)
-                .background(surface, in: RoundedRectangle(cornerRadius: 8))
-                .padding(.leading, 20).padding(.trailing, -10)
             }
             if let issues = report.issuesByCategory[category], !issues.isEmpty {
                 DisclosureGroup(L("%@ 处未完成扫描 · 查看原因", issues.count.formatted())) {
@@ -470,17 +533,17 @@ struct Panel: View {
                             Text(issues[path] ?? "").foregroundStyle(muted)
                         }
                     }.padding(.vertical, 6)
-                }.font(.caption).padding(10)
+                }.font(.caption)
             }
-            if let notice = report.notices[category] { Text(notice) }
+            if let notice = report.notices[category] { Text(notice).padding(.leading, OutlineMetrics.indent) }
             if category == .largeFiles, report.duplicateLargeCount > 0 {
-                Text(L("另有 %@ 个大文件副本已归入「重复文件」", report.duplicateLargeCount.formatted()))
+                Text(L("另有 %@ 个大文件副本已归入「重复文件」", report.duplicateLargeCount.formatted())).padding(.leading, OutlineMetrics.indent)
             }
             if (category != .projects || report.projects.isEmpty) && plans.isEmpty && rows.isEmpty && items.isEmpty && !report.hasIssue(category) && !(category == .largeFiles && report.duplicateLargeCount > 0) {
-                Text(L("未发现条目")).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+                Text(L("未发现条目")).padding(.leading, OutlineMetrics.indent)
             }
             ForEach(plans) { plan in
-                HStack {
+                HStack(spacing: OutlineMetrics.gap) {
                     Text(displayPath(plan.source)).lineLimit(1).truncationMode(.middle).help(plan.source.path)
                     Spacer()
                     if plan.entries.count > 128 {
@@ -491,11 +554,12 @@ struct Panel: View {
                             model.toggleSelection([plan.source.path])
                         }
                     }
-                }
+                }.padding(.leading, OutlineMetrics.indent)
                 cleanupDetails(plan)
             }
             if category.documents && !rows.isEmpty {
                 Text(category == .duplicates ? L("仅列出内容完全相同的副本，至少保留一份。") : L("仅按大小列出，请确认无需保留"))
+                    .padding(.leading, OutlineMetrics.indent)
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { row in specialtyRow([row]) }
                 }
@@ -510,21 +574,28 @@ struct Panel: View {
                             if group.contains(where: { $0.manualArtifact != nil }) {
                                 Text(L("默认不选，分类全选时包含")).font(.system(size: 11))
                             }
-                        }.padding(.top, 6)
+                        }.padding(.leading, OutlineMetrics.indent).padding(.top, 2)
                         LazyVStack(spacing: 0) {
                             ForEach(group) { row in specialtyRow([row]) }
                         }
                     }
                 }
             } else {
-                ForEach(category == .projects ? [] : rows) { row in specialtyRow([row]) }
+                ForEach(category == .projects ? [] : rows) { row in
+                    specialtyRow([row], divider: row.id != rows.first?.id)
+                }
             }
             ForEach(items.filter { item in !plans.contains { $0.source.path == item.path } }) { developmentCleanupRow($0) }
         }.font(.system(size: 12)).foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10).padding(.bottom, 8)
+            .disclosureGroupStyle(ResultDisclosureStyle())
+            .padding(.leading, OutlineMetrics.detailInset)
+            .padding(.trailing, OutlineMetrics.edge)
+            .padding(.vertical, 6)
+            .background(surface, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.leading, OutlineMetrics.title - OutlineMetrics.detailInset).padding(.bottom, 8)
     }
 
-    private func specialtyRow(_ group: [SpecialtyCandidate]) -> some View {
+    private func specialtyRow(_ group: [SpecialtyCandidate], divider: Bool = true) -> some View {
         let first = group[0]
         let eligible = group.allSatisfy { $0.selectable != nil }
         let selected = group.allSatisfy { model.selection.contains($0.id) }
@@ -537,34 +608,38 @@ struct Panel: View {
         }.first
         let title = first.kind.isDownload || first.kind.document ? first.url.lastPathComponent : (project.map { $0 + " · " + first.kind.title } ?? first.kind.title)
         return VStack(spacing: 0) {
-            rule
-            HStack(spacing: 10) {
+            if divider { rule }
+            HStack(spacing: OutlineMetrics.gap) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                    Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(primaryText).lineLimit(1).truncationMode(.middle)
                     if !first.kind.isDownload {
                         Text(displayPath(first.url)).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
                     } else if let root = first.selectable?.download?.root, first.url.deletingLastPathComponent().path != root.path {
                         Text(displayPath(first.url.deletingLastPathComponent())).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
                     }
                     Text(detail).font(.system(size: 11)).foregroundStyle(muted)
+                        .fixedSize(horizontal: false, vertical: true)
                     if first.artifact?.download?.keeper != nil {
                         Button(L("改为保留此份")) { model.retainDownload(first.url) }
                             .buttonStyle(.plain).disabled(model.cleanupRunning).underline()
                     }
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 Text(sizeText(group.reduce(0) { $0 + $1.bytes }))
                     .font(.system(size: 12)).foregroundStyle(muted).monospacedDigit()
+                    .fixedSize()
                 if eligible {
                     checkBox(label: L("选择 %@ 清理", title), checked: selected,
                              disabled: model.cleanupRunning || model.specialtyReadOnly) {
                         model.toggleSelection(Set(group.map(\.id)))
                     }
+                } else {
+                    Color.clear.frame(width: OutlineMetrics.selectionWidth, height: 1)
                 }
             }
-            .padding(.leading, 12).padding(.vertical, 9)
+            .padding(.vertical, 7)
             .help(group.map { $0.url.path }.joined(separator: "\n"))
-        }
+        }.padding(.leading, OutlineMetrics.indent)
     }
 
     private var scanProgressList: some View {
@@ -632,7 +707,7 @@ struct Panel: View {
     }
 
     private func developmentCleanupRow(_ item: DevelopmentCleanupItem) -> some View {
-        HStack(alignment: .top, spacing: 14) {
+        HStack(alignment: .top, spacing: OutlineMetrics.gap) {
             developmentCleanupDisclosure(item)
             if item.runtimeSelectable {
                 checkBox(label: item.title, checked: model.runtimeSelection.contains(item.id),
@@ -644,8 +719,10 @@ struct Panel: View {
                          disabled: model.running || model.cleanupRunning || model.developmentLoading) {
                     model.toggleAndroid(item)
                 }
+            } else {
+                Color.clear.frame(width: OutlineMetrics.selectionWidth, height: 1)
             }
-        }.padding(.horizontal, 7).padding(.vertical, 8)
+        }.padding(.vertical, 4)
     }
 
     private func developmentCleanupDisclosure(_ item: DevelopmentCleanupItem) -> some View {
@@ -683,12 +760,14 @@ struct Panel: View {
         } label: {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.title).fontWeight(.medium)
+                    Text(item.title).font(.system(size: 13, weight: .medium)).foregroundStyle(primaryText)
+                        .lineLimit(1).truncationMode(.middle).help(item.title)
+                        .alignmentGuide(.resultTitle) { $0[VerticalAlignment.center] }
                     Text(item.recommendation).font(.system(size: 11)).foregroundStyle(muted)
                 }
                 Spacer()
                 if let bytes = item.bytes {
-                    Text(sizeText(bytes)).monospacedDigit().foregroundStyle(muted)
+                    Text(sizeText(bytes)).monospacedDigit().foregroundStyle(muted).fixedSize()
                 }
             }
         }
@@ -716,7 +795,7 @@ struct Panel: View {
                         projectList
                     }
                 }
-                .padding(.horizontal, 8).padding(.bottom, 10)
+                .padding(.leading, OutlineMetrics.sectionChild).padding(.trailing, 8).padding(.bottom, 10)
             }
         }.padding(.top, 8)
     }
@@ -1118,7 +1197,7 @@ struct Panel: View {
                     RoundedRectangle(cornerRadius: 4).fill(checked || partial ? accent : .clear)
                     RoundedRectangle(cornerRadius: 4).strokeBorder(checked || partial ? accent.opacity(0.42) : muted.opacity(0.52))
                     if checked || partial { Image(systemName: partial ? "minus" : "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(accentInk) }
-                }.frame(width: 16, height: 16).frame(width: 22, height: 25)
+                }.frame(width: 16, height: 16).frame(width: OutlineMetrics.selectionWidth, height: 25)
             }.contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(disabled)
             .opacity(disabled ? 0.35 : 1)
@@ -1196,7 +1275,7 @@ struct Panel: View {
             }
         }.font(.system(size: 12)).foregroundStyle(muted)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 45).padding(.trailing, 8).padding(.bottom, 10)
+            .padding(.leading, OutlineMetrics.sectionChild).padding(.trailing, 8).padding(.bottom, 10)
     }
 
     private func sessionRow(_ session: ProtectedUsage) -> some View {
@@ -1216,7 +1295,7 @@ struct Panel: View {
             }
         }.foregroundStyle(muted)
             .padding(.vertical, 6)
-            .padding(.leading, 45)
+            .padding(.leading, OutlineMetrics.sectionChild)
             .padding(.trailing, 8)
     }
 
@@ -1253,14 +1332,10 @@ struct Panel: View {
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { expandedCleanupPlan = expanded ? nil : plan.id }
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 9)
-                        .accessibilityHidden(true)
+                ResultDisclosureLabel(expanded: expanded) {
                     Text(title)
                 }
-                .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 25, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1283,13 +1358,12 @@ struct Panel: View {
                     }
                 }
                 .foregroundStyle(muted)
-                .padding(.top, 8)
+                .padding(.leading, 2 * OutlineMetrics.indent)
+                .padding(.trailing, OutlineMetrics.selectionSlot)
+                .padding(.top, 6)
             }
         }
         .font(.system(size: 12))
-        .padding(12)
-        .background { cardSurface }
-        .padding(.top, 8)
         .id(plan.id)
     }
 
