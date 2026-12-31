@@ -3,6 +3,7 @@
 Glade 是一款 macOS 菜单栏工具，用于查看开发项目和构建缓存占用，并清理符合条件的可重建文件。受保护区域可查看 Codex 和 Gemini CLI 会话文件的已分配空间。
 
 - 本机升级请用 `/bin/bash build.sh --local-install` 构建 `Build/Local/Glade.app`。该命令只构建和验证签名，不自动安装。要求钥匙串中有唯一有效的 Developer ID Application 身份，缺失或不唯一时停止。保持同一开发团队、应用标识和签名要求，首次切换后系统可能再次询问各文件夹权限。本机包不带时间戳，未经公证。
+- 通用本机包用 `/bin/bash build.sh --universal2`。在 `Build/Universal2/run.*/` 生成适用于 macOS 13 及以上的 arm64 和 x86_64 双架构 DMG。应用和镜像均使用同一本机 Developer ID 签名，不申请时间戳或公证，不自动安装。转到其他 Mac 时可能被系统拦截。
 - 开发调试用 `/bin/bash build.sh`，产物使用临时签名。请勿用此包覆盖日常安装，否则更新后可能再次请求文件夹权限。
 - 本机试用：打开 `Build/Glade.app`
 - 在指定外接屏幕调试：`open -g -n Build/Glade.app --args --debug-display="显示器名称"`
