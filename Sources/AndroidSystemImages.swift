@@ -1,4 +1,5 @@
 import Darwin
+import CryptoKit
 import Foundation
 
 struct AndroidImagePackage: Codable, Hashable, Sendable {
@@ -124,7 +125,7 @@ enum AndroidSystemImages {
                         guard !image.lastPathComponent.hasPrefix(".") else { continue }
                         let package = ["system-images", api.lastPathComponent, tag.lastPathComponent, image.lastPathComponent]
                         guard let identity = AndroidImagePackage.DirectoryIdentity(image),
-                              let id = packageID(package), let revision = packageRevision(at: image, expectedID: id),
+                              let id = packageID(package), let revision = packageMetadata(at: image, expectedID: id)?.revision,
                               let usage = try? ProjectUsage.scan(image, limit: 50_000),
                               usage.skipped == 0, !usage.reachedLimit,
                               AndroidImagePackage.DirectoryIdentity(image) == identity else {
@@ -240,7 +241,7 @@ enum AndroidSystemImages {
         return parts.joined(separator: ";")
     }
 
-    private static func packageRevision(at url: URL, expectedID: String) -> AndroidImagePackage.Revision? {
+    static func packageMetadata(at url: URL, expectedID: String) -> (revision: AndroidImagePackage.Revision, digest: Data)? {
         guard let data = regularData(at: url.appendingPathComponent("package.xml")),
               let doc = try? XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever]),
               doc.dtd == nil,
@@ -248,8 +249,15 @@ enum AndroidSystemImages {
               packages.count == 1, let package = packages.first as? XMLElement,
               package.attribute(forName: "path")?.stringValue == expectedID,
               AndroidImagePackage.elements("revision", in: package).count == 1,
-              let revision = AndroidImagePackage.elements("revision", in: package).first else { return nil }
-        return AndroidImagePackage.Revision(revision)
+              let revision = AndroidImagePackage.elements("revision", in: package).first,
+              let parsed = AndroidImagePackage.Revision(revision) else { return nil }
+        let details = AndroidImagePackage.elements("type-details", in: package)
+        guard details.count <= 1 else { return nil }
+        if let detail = details.first {
+            let abi = AndroidImagePackage.elements("abi", in: detail)
+            guard abi.isEmpty || (abi.count == 1 && abi[0].stringValue == expectedID.components(separatedBy: ";").last) else { return nil }
+        }
+        return (parsed, Data(SHA256.hash(data: data)))
     }
 
     private static func unique(_ urls: [URL]) -> [URL] {
@@ -261,7 +269,7 @@ enum AndroidSystemImages {
         url.standardizedFileURL.path == url.resolvingSymlinksInPath().path
     }
 
-    private static func missing(_ url: URL) -> Bool {
+    static func missing(_ url: URL) -> Bool {
         var info = stat()
         return lstat(url.path, &info) != 0 && errno == ENOENT
     }

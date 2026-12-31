@@ -125,6 +125,40 @@ do {
         request: { _,_ in fatalError("Device booted after dry run") })
     fatalError("Expected late boot guard")
 } catch { precondition(error.localizedDescription == "late boot") }
+// Use the same cooperative signal as the mixed cleanup footer.
+for phase in ["before", "preflight", "during", "second-preflight", "unverified"] {
+    let signal = DispatchWorkItem {}
+    if phase == "before" { signal.cancel() }
+    var probes = 0
+    var deletes = [String]()
+    var lists = 0
+    do {
+        _ = try AppleSimulatorRuntimes.remove([selected, variant], stop: { signal.isCancelled }, refresh: { _ in
+            probes += 1
+            return protected.0
+        }, confirm: { _,_ in }, busy: {
+            if phase == "preflight" || (phase == "second-preflight" && probes == 2) { signal.cancel() }
+            return false
+        }, request: { args,_ in
+            if args == ["runtime", "list", "-j"] {
+                lists += 1
+                return phase == "unverified" ? images : Data("{}".utf8)
+            }
+            deletes.append(args.last!)
+            if phase == "during" || phase == "unverified" { signal.cancel() }
+            return Data()
+        })
+        preconditionFailure("continued after stop")
+    } catch {
+        let started = phase != "before" && phase != "preflight"
+        precondition(probes == (phase == "before" ? 0 : phase == "second-preflight" ? 2 : 1))
+        precondition(deletes == (started ? [selected.appleRuntime!.uuid.uuidString] : []) && lists == deletes.count)
+        let expected = phase == "unverified" ? L("未能确认移除结果，请重新扫描。")
+            : (started ? L("已移除 %@ 个运行时。", 1.formatted()) + " " : "") + CleanupError.stopped.localizedDescription
+        precondition(error.localizedDescription == expected)
+    }
+}
+print("PASS: stop before, during and between runtime operations, preserving verification and partial counts")
 var attempted: [[String]] = []
 let count = try AppleSimulatorRuntimes.remove([selected, variant], refresh: { _ in protected.0 }, confirm: { _,_ in }, busy: { false }) { args,_ in
     if args == ["runtime", "list", "-j"] { return Data("{}".utf8) }

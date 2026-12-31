@@ -49,6 +49,8 @@ struct Panel: View {
     @SwiftUI.State private var showingAllProjects = false
     @SwiftUI.State private var projectFolder = 0
     @SwiftUI.State private var projectScrollRequest = false
+    @SwiftUI.State private var downloadToDiscard: AndroidImageCatalog.Temporary?
+    @SwiftUI.State private var backupToDiscard: AndroidImageRemoval.Receipt?
     @SwiftUI.State private var confirmation: HomeSelection?
 
     @Environment(\.colorScheme) private var scheme
@@ -97,6 +99,23 @@ struct Panel: View {
         .onAppear { if startsInProject { showingProject = true; showingProjectDetail = true } }
         .task {
             if model.specialtyReadOnly && model.report == nil { model.scan() }
+        }
+        .alert(L("将未使用的临时归档移到废纸篓？"), isPresented: Binding(
+            get: { downloadToDiscard != nil }, set: { if !$0 { downloadToDiscard = nil } }
+        ), presenting: downloadToDiscard) { download in
+            Button(L("移到废纸篓"), role: .destructive) { model.abandonDownload(download) }
+            Button(L("取消"), role: .cancel) {}
+        } message: { download in
+            Text(L("仅移走 Glade 临时下载的 Android 压缩包（%@），不影响已安装的镜像和恢复副本。", sizeText(download.proof.file.size)))
+        }
+        .alert(L("将这份 Android 备份移到废纸篓？"), isPresented: Binding(
+            get: { backupToDiscard != nil }, set: { if !$0 { backupToDiscard = nil } }
+        ), presenting: backupToDiscard) { receipt in
+            Button(L("移到废纸篓"), role: .destructive) { model.abandonAndroidBackup(receipt) }
+            Button(L("取消"), role: .cancel) {}
+        } message: { receipt in
+            Text(L("仅移走 %@ 的本批备份和记录，可能包含不完整或损坏的文件。当前镜像和设备数据不变。此后无法从 Glade 恢复该批次。",
+                   receipt.item.title))
         }
         .alert(confirmationTitle, isPresented: Binding(
             get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
@@ -649,13 +668,13 @@ struct Panel: View {
                         if AndroidImageRemoval.tools(for: item) == nil {
                             Text(L("此 SDK 没有可核实的 SDK Manager，镜像保持原位。"))
                         }
-                        compactAction(L("移除临时归档"), icon: "xmark", enabled: !model.cleanupRunning) { model.discardAndroidRecovery() }
+                        compactAction(recovery.temporaryFolder == nil ? L("取消选择") : L("移除临时归档"), icon: "xmark", enabled: !model.cleanupRunning) { model.discardAndroidRecovery() }
                     } else if model.androidRecoveryItem == item.id && model.androidRecoveryError == nil {
-                        compactAction(L("取消下载"), icon: "xmark") { model.discardAndroidRecovery() }
+                        compactAction(L("取消验证"), icon: "xmark") { model.discardAndroidRecovery() }
                     } else {
                         if model.androidRecoveryItem == item.id, let error = model.androidRecoveryError { Text(error) }
-                        compactAction(L("下载并验证恢复归档 · %@", sizeText(archive.size)), icon: "arrow.down.circle",
-                                      enabled: !model.cleanupRunning && !model.running) {
+                        compactAction(L("验证恢复归档，缺失时下载 · %@", sizeText(archive.size)), icon: "arrow.down.circle",
+                                      enabled: !model.cleanupRunning && !model.running && !model.developmentLoading) {
                             model.prepareAndroidRecovery(item)
                         }
                     }
@@ -1052,7 +1071,7 @@ struct Panel: View {
             protectionBadge(L("Git 仓库"), icon: "point.3.connected.trianglepath.dotted")
             protectionBadge(L("AI 会话"), icon: "sparkle")
             Menu {
-                Button(L("清理记录"), action: openCleanupHistory).disabled(model.cleanupRunning || model.running)
+                Button(!model.interruptedDownloads.isEmpty || model.androidHistory.needsAttention ? L("清理记录 · 有待处理的备份") : L("清理记录"), action: openCleanupHistory).disabled(model.cleanupRunning || model.running)
                 Divider()
                 Button(L("设置…")) { showPreferences(.general) }.keyboardShortcut(",")
                 Button(L("关于 Glade")) { showPreferences(.about) }
@@ -1333,7 +1352,7 @@ struct Panel: View {
                             }
                         }
                     }
-                    if model.issueReports.isEmpty && model.cleanupReceipts.isEmpty && model.androidReceipts.isEmpty && model.specialtyReceipts.isEmpty && !model.cleanupHistoryRunning && model.cleanupHistoryMessage == nil {
+                    if model.issueReports.isEmpty && model.cleanupReceipts.isEmpty && model.androidHistory.isEmpty && model.interruptedDownloads.isEmpty && model.specialtyReceipts.isEmpty && !model.cleanupHistoryRunning && model.cleanupHistoryMessage == nil {
                         Text(L("暂无清理记录。")).foregroundStyle(muted)
                     }
                     if restorableReceipts.count > 1 && activeReceipt == nil {
@@ -1359,17 +1378,87 @@ struct Panel: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(10).background(surface, in: RoundedRectangle(cornerRadius: 8))
                     }
-                    ForEach(model.androidReceipts) { receipt in
+                    ForEach(model.interruptedDownloads) { download in
+                        HStack {
+                            Text(L("Android 临时下载 · %@", sizeText(download.proof.file.size)))
+                            Spacer()
+                            compactAction(L("移到废纸篓"), icon: "trash",
+                                          enabled: !model.running && !model.cleanupRunning && !model.specialtyReadOnly && !model.developmentLoading) {
+                                downloadToDiscard = download
+                            }
+                        }
+                        .padding(10).background(surface, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    ForEach(model.androidHistory.issues) { issue in
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(receipt.item.title).fontWeight(.semibold)
-                            Text(receipt.item.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                            if receipt.restored {
+                            Text(L("Android 恢复批次异常")).fontWeight(.semibold)
+                            Text(issue.reason).foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
+                            Text(issue.location.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                            compactAction(L("在访达中显示"), icon: "folder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([issue.location])
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10).background(surface, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    ForEach(model.androidHistory.entries, id: \.folder) { receipt in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(receipt.record.item.title).fontWeight(.semibold)
+                            Text(receipt.record.item.path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                            if let bytes = receipt.estimatedBackupBytes {
+                                Text(L("恢复副本约 %@", sizeText(bytes))).foregroundStyle(muted)
+                            }
+                            if receipt.markerConflict || receipt.unavailable || receipt.archiveBlocked || receipt.ownershipBlocked {
+                                Group {
+                                    if receipt.archiveUnreadable {
+                                        Text(receipt.finalizationHint)
+                                    } else if receipt.archiveBlocked || receipt.eligibility == .invalidArchive {
+                                        Text(L("恢复归档缺失或已变化，请核对 official.zip。"))
+                                    } else if receipt.ownershipBlocked || receipt.eligibility == .invalidMetadata {
+                                        Text(L("无法核实镜像信息或备份归属，请检查批次目录。"))
+                                    } else if receipt.eligibility == .invalidPath {
+                                        Text(L("无法安全访问恢复路径，请检查目录和权限。"))
+                                    } else if receipt.markersBlocked {
+                                        Text(receipt.finalizationHint)
+                                    } else if receipt.pendingFinalization || receipt.canRestore {
+                                        Text(L("恢复标记重名。收尾时会保留原文件，另存标记。"))
+                                    } else if receipt.restored {
+                                        Text(L("已保留重名文件。"))
+                                    } else {
+                                        Text(L("已保留重名文件。请在访达中核对后刷新记录。"))
+                                    }
+                                }
+                                .foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
+                                compactAction(L("在访达中显示"), icon: "folder") {
+                                    NSWorkspace.shared.activateFileViewerSelecting([receipt.folder])
+                                }
+                            }
+                            if receipt.preparing {
+                                Text(L("备份准备中断，尚未执行卸载。")).foregroundStyle(muted)
+                            } else if receipt.retired {
+                                Text(L("旧镜像归档已移除。"))
+                            } else if receipt.pendingFinalization && !receipt.canFinish {
+                                Text(L("镜像已恢复，归档暂时保留。")).foregroundStyle(muted)
+                            } else if receipt.canFinish {
+                                compactAction(receipt.markerConflict ? L("保留重名文件并收尾") : L("镜像已恢复，重试收尾"), icon: "arrow.clockwise",
+                                              enabled: !model.running && !model.cleanupRunning && !model.specialtyReadOnly) {
+                                    model.restoreAndroidImage(receipt.record, finishOnly: true)
+                                }
+                            } else if receipt.archiveOnly {
+                                Text(L("仅剩旧归档，无法原位恢复。")).foregroundStyle(muted)
+                            } else if receipt.restored {
                                 Text(L("已原位恢复 Android 系统镜像。"))
                             } else if receipt.canRestore {
                                 compactAction(L("恢复 Android 系统镜像"), icon: "arrow.uturn.backward",
-                                              enabled: !model.running && !model.cleanupRunning) { model.restoreAndroidImage(receipt) }
-                            } else {
+                                              enabled: !model.running && !model.cleanupRunning && !model.specialtyReadOnly) { model.restoreAndroidImage(receipt.record) }
+                            } else if !receipt.unavailable {
                                 Text(L("恢复位置已有内容，恢复副本已保留。"))
+                            }
+                            if receipt.canAbandon {
+                                compactAction(receipt.archiveOnly ? L("将旧归档移到废纸篓…") : L("撤销备份…"), icon: "trash",
+                                              enabled: !model.running && !model.cleanupRunning && !model.specialtyReadOnly && !model.developmentLoading) {
+                                    backupToDiscard = receipt.record
+                                }
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)

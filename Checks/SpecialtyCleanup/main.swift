@@ -113,18 +113,34 @@ if hostBusy {
 } else {
     id = try store.moveSpecialty([cleanArchive, compiler])
 }
+// Finder chose a suffix but the last location write did not persist.
+let originalBatch = trash.appendingPathComponent("Glade-Specialty-" + id.uuidString)
+let renamedBatch = trash.appendingPathComponent(originalBatch.lastPathComponent + " 57")
+try files.moveItem(at: originalBatch, to: renamedBatch)
+try files.createDirectory(at: originalBatch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+let outsideBatch = root.appendingPathComponent(renamedBatch.lastPathComponent)
+try files.moveItem(at: renamedBatch, to: outsideBatch)
+let outsideRestore = try? store.restoreSpecialty(id)
+precondition(outsideRestore == nil && files.fileExists(atPath: outsideBatch.path))
+try files.moveItem(at: outsideBatch, to: renamedBatch)
+let rediscovered = try store.specialtyReceipts().first { $0.id == id }
+print("renamed batch remaining", rediscovered?.remaining ?? -1)
+precondition(rediscovered?.remaining == 2)
 let moved = try store.specialtyReceipts().first { $0.id == id }!
 precondition(!files.fileExists(atPath: archive.path) && !files.fileExists(atPath: cache.path))
 precondition(moved.inTrash && moved.remaining == 2 && moved.releasedBytes == 0)
 precondition(moved.batch.artifacts.reduce(0) { $0 + $1.bytes } == batchBytes)
 try Data("conflict".utf8).write(to: archive)
-let restoredFirst = try store.restoreSpecialty(id)
+var movedOnRestore = 0
+let restoredFirst = try store.restoreSpecialty(id) { movedOnRestore += 1 }
+precondition(movedOnRestore == 1)
 let occupyingData = try Data(contentsOf: archive)
 let compilerRestored = try Data(contentsOf: compilerFile)
 precondition(restoredFirst == 1 && occupyingData == Data("conflict".utf8))
 precondition(compilerRestored == Data("STAT".utf8) + bytes)
 try files.removeItem(at: archive)
-let restoredLast = try store.restoreSpecialty(id)
+let restoredLast = try store.restoreSpecialty(id) { movedOnRestore += 1 }
+precondition(movedOnRestore == 2)
 let original = try Data(contentsOf: archive)
 let finished = try store.specialtyReceipts().first { $0.id == id }!
 precondition(restoredLast == 1 && original == bytes)
@@ -159,3 +175,71 @@ precondition(!SpecialtyInspection.usesBuildRoot("p42\nn\(derived.path)-other/bui
 precondition(SpecialtyInspection.usesBuildRoot("p42\nn\(derived.path)/Build/build.db", root: derived, workspace: workspace))
 precondition(SpecialtyInspection.usesBuildRoot("p42\nn\(workspace.path)/project.pbxproj", root: derived, workspace: workspace))
 print("PASS: build directory, workspace and unrelated compiler paths")
+
+// An external writer can replace a name while the final occupancy probe runs.
+do {
+    let path = input.appendingPathComponent("race.zip")
+    try bytes.write(to: path)
+    let selected = try store.specialtySnapshot(path, kind: .ndk27)
+    let replacement = Data("not selected".utf8)
+    var probes = 0
+    _ = try? store.moveSpecialty([selected], busy: { _ in
+        probes += 1
+        if probes == 2 { try replacement.write(to: path, options: .atomic) }
+        return false
+    })
+    let kept = try? Data(contentsOf: path)
+    print("late occupancy replacement preserved", kept == replacement)
+    precondition(probes == 2 && kept == replacement, "cleanup moved a replacement")
+}
+
+do {
+    let path = input.appendingPathComponent("restore-race.zip")
+    try bytes.write(to: path)
+    let selected = try store.specialtySnapshot(path, kind: .ndk27)
+    let batch = try store.moveSpecialty([selected], busy: { _ in false })
+    let replacement = Data("new user file".utf8)
+    var moved = false
+    let result = try? store.restoreSpecialty(batch) {
+        moved = true
+        try! replacement.write(to: path, options: .atomic)
+    }
+    let kept = try? Data(contentsOf: path)
+    print("specialty restore replacement preserved", kept == replacement)
+    precondition(moved && result == nil && kept == replacement, "restore rollback moved a replacement")
+}
+
+do {
+    let paths = ["a.zip", "b.zip"].map { input.appendingPathComponent($0) }
+    for path in paths { try bytes.write(to: path) }
+    let rows = try paths.map { try store.specialtySnapshot($0, kind: .ndk27) }
+    let batchID = try store.moveSpecialty(rows, busy: { _ in false })
+    let shown = try store.specialtyReceipts().first { $0.id == batchID }!.batch
+    let manifest = store.journal.appendingPathComponent(batchID.uuidString + ".json")
+    let saved = try Data(contentsOf: manifest)
+    let changed = SpecialtyBatch(id: batchID, date: shown.date, artifacts: [rows[0]], staging: shown.staging)
+    let other = try JSONEncoder().encode(changed)
+    try other.write(to: manifest, options: .atomic)
+    precondition((try? store.restoreSpecialty(batchID, expected: shown)) == nil)
+    precondition(!files.fileExists(atPath: paths[0].path))
+    try saved.write(to: manifest, options: .atomic)
+    let partial = try? store.restoreSpecialty(batchID, expected: shown) {
+        try! other.write(to: manifest, options: .atomic)
+    }
+    precondition(partial == nil && files.fileExists(atPath: paths[0].path) && !files.fileExists(atPath: paths[1].path))
+    try saved.write(to: manifest, options: .atomic)
+    let resumed = try store.restoreSpecialty(batchID, expected: shown)
+    let history = try store.specialtyReceipts().first { $0.id == batchID }
+    precondition(resumed == 1 && history?.restored == 2 && history?.remaining == 0)
+    print("PASS: stale manifest rejected, interrupted restore resumes without duplicate moves")
+}
+
+do {
+    let path = input.appendingPathComponent("cross-batch.zip")
+    try bytes.write(to: path)
+    let row = try store.specialtySnapshot(path, kind: .ndk27)
+    let repeated = HomeBatch(plans: [], files: Array(repeating: row, count: 25))
+    let report = repeated.execute(using: store)
+    print("cross-batch repeated path moved", report.moved)
+    precondition(report.moved == 0 && !report.issues.isEmpty && files.fileExists(atPath: path.path))
+}

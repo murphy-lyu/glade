@@ -19,6 +19,10 @@ precondition(lstat(firstFile.path, &fileInfo) == 0)
 precondition(first.growth[0].bytes >= fileInfo.st_blocks * 512)
 precondition(first.growth[0].bytes < fileInfo.st_blocks * 1024)
 
+let invalid = ScheduledCheckSnapshot(checkedAt: .now, measurements: first.measurements,
+    previous: first.measurements.mapValues { .init(bytes: .min, identity: $0.identity, partial: false) })
+precondition(invalid.growth[0].change == nil)
+print("PASS: damaged historical sizes excluded from growth")
 let growthFile = project.appendingPathComponent("growth.bin")
 try Data(repeating: 29, count: 65_536).write(to: growthFile)
 let next = try ScheduledCheckCore.projectCheck(roots: [project], previous: first)

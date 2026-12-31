@@ -133,14 +133,20 @@ private func test(systemTrash: Bool) throws {
 
     // A lost final receipt must still locate and verify a batch already sent to Trash.
     try files.removeItem(at: journal.appendingPathComponent(plan.id.uuidString + ".result"))
+    if !systemTrash {
+        try files.moveItem(at: batch, to: simulatedTrash.appendingPathComponent(batch.lastPathComponent + " 2"))
+    }
     let interrupted = try storage.history().receipts
     try require(interrupted.count == 1 && !interrupted[0].finished && interrupted[0].remaining == 1, "interrupted batch could not recover")
     try replacement.write(to: one, options: .withoutOverwriting)
-    let conflict = try storage.restore(interrupted[0])
+    var moveCount = 0
+    let conflict = try storage.restore(interrupted[0]) { moveCount += 1 }
+    try require(moveCount == 0, "conflict invalidated home selection")
     try require(conflict.done == 0 && conflict.skipped == 1, "existing rebuilt archive was not protected")
     try require(try Data(contentsOf: one) == replacement, "restore overwrote existing archive")
     try files.removeItem(at: one)
-    let restored = try storage.restore(interrupted[0])
+    let restored = try storage.restore(interrupted[0]) { moveCount += 1 }
+    try require(moveCount == 1, "restore failed to invalidate stale scan")
     try require(restored.done == 1 && restored.skipped == 0, "restore did not move isolated fixture back")
     try require(try Data(contentsOf: one) == data, "restored archive differs")
     try require(try storage.history().receipts.first?.remaining == 0, "receipt still shows a recoverable file")
@@ -173,6 +179,52 @@ private func test(systemTrash: Bool) throws {
         throw TestFailure("legacy test batch was not sent to trash")
     }
 
+    if !systemTrash {
+        // Fail only the final journal rename after the payload is back.
+        let partial = try storage.preview()
+        let moved = try storage.execute(partial)
+        try require(moved.done == 1, "expected one item for interrupted restore")
+        let receipt = try storage.history().receipts.first { $0.id == partial.id }!
+        let mark = journal.appendingPathComponent(partial.id.uuidString + ".restored")
+        let pending = root.appendingPathComponent("pending")
+        do {
+            _ = try storage.restore(receipt) {
+                try! files.moveItem(at: mark, to: pending)
+                try! files.createDirectory(at: mark, withIntermediateDirectories: false)
+            }
+            throw TestFailure("final journal failure was ignored")
+        } catch is CleanupError {}
+        try files.removeItem(at: mark)
+        try files.moveItem(at: pending, to: mark)
+        let readback = try storage.history().receipts.first { $0.id == partial.id }
+        try require(readback?.remaining == 0 && readback?.restored == 1, "stale count after late restore error")
+        print("PASS: journal failure after move reloaded as one restored, zero remaining")
+        let race = try storage.preview()
+        try require(try storage.execute(race).done == 1, "race fixture missing")
+        let staged = try storage.history().receipts.first { $0.id == race.id }!
+        let replacement = Data("external replacement".utf8)
+        let changed = try storage.restore(staged) {
+            try! replacement.write(to: one, options: .atomic)
+        }
+        try require(changed.unexpected == 1 && (try? Data(contentsOf: one)) == replacement,
+                    "cache restore rollback moved a replacement")
+        print("PASS: cache restore preserves a concurrent replacement")
+        try data.write(to: one, options: .atomic)
+        try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -1000)], ofItemAtPath: one.path)
+        let reloaded = try storage.preview()
+        try require(try storage.execute(reloaded).done == 1, "journal replacement fixture missing")
+        let displayed = try storage.history().receipts.first { $0.id == reloaded.id }!
+        let manifestURL = journal.appendingPathComponent(reloaded.id.uuidString + ".json")
+        let manifestBytes = try Data(contentsOf: manifestURL)
+        let staleResult = try? storage.restore(displayed) {
+            try! Data([0]).write(to: manifestURL, options: .atomic)
+        }
+        try require(staleResult == nil && files.fileExists(atPath: one.path), "changed manifest reported success")
+        try manifestBytes.write(to: manifestURL, options: .atomic)
+        try require(try storage.history().receipts.first { $0.id == reloaded.id }?.restored == 1,
+                    "pending restore lost after manifest recovery")
+        print("PASS: changed cache manifest stops restore and preserves recovery evidence")
+    }
     try Data("wrong tag\n".utf8).write(to: tag)
     do {
         _ = try storage.preview()

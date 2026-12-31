@@ -89,6 +89,15 @@ let openFD = open(old.path,O_RDONLY)
 precondition(openFD >= 0)
 blocked(installer)
 close(openFD)
+var archiveChecks = 0
+let changedExtract = try? store.moveSpecialty([extracted], busy: { _ in
+    archiveChecks += 1
+    if archiveChecks == 2 { try Data(repeating: 77, count: 16384).write(to: txt, options: .atomic) }
+    return false
+})
+let archiveProtected = changedExtract == nil && fm.fileExists(atPath: extracted.id)
+print("late extraction change protected", archiveProtected)
+precondition(archiveChecks == 2 && archiveProtected)
 try Data("changed".utf8).write(to:txt)
 blocked(extracted)
 let batch = try store.moveSpecialty([copy,installer])
@@ -105,7 +114,15 @@ let originalBytes = try Data(contentsOf:old)
 precondition(originalBytes == Data(repeating:1,count:16384))
 let fresh = try DownloadAudit.scan(root:input,storage:store,now:Date(timeIntervalSinceNow:86400*10),issues:&issues)
 let duplicate = fresh.first(where: \.recommended)!.artifact!
-try fm.removeItem(at:duplicate.download!.keeper!)
+var keeperProbes = 0
+let lateKeeper = try? store.moveSpecialty([duplicate], busy: { _ in
+    keeperProbes += 1
+    if keeperProbes == 2 { try fm.removeItem(at: duplicate.download!.keeper!) }
+    return false
+})
+let keptAfterProbe = fm.fileExists(atPath: duplicate.id)
+print("last copy preserved after occupancy probe", keptAfterProbe)
+precondition(keeperProbes == 2 && lateKeeper == nil && keptAfterProbe)
 blocked(duplicate)
 try write("Tool-1.2.pkg",88)
 blocked(installer)
@@ -135,3 +152,46 @@ let changedGroup = checked.first { $0.url == groupedOld }!.manualArtifact!
 try Data(repeating:75,count:16384).write(to:groupedOld)
 blocked(changedGroup)
 print("PASS: group-write installer manual only, permissions, busy, changed and restore")
+
+let peers = try ["A.pkg","B.pkg","C.pkg"].map { try write($0, 91) }
+var peerIssues = [String:String]()
+let fallback = try DownloadAudit.scan(root: input, storage: store, now: Date(timeIntervalSinceNow: 864000),
+                                      issues: &peerIssues) { a,b,root in
+    if b == peers[0] { throw DownloadAudit.ComparisonFailure(url: b) }
+    return try DownloadAudit.identical(a,b,root: root)
+}
+precondition(peerIssues[peers[0].path] != nil && peerIssues[peers[1].path] == nil)
+precondition(fallback.first { $0.url == peers[0] }?.selectable == nil)
+precondition(fallback.first { $0.url == peers[1] }?.retainedCopy != nil)
+precondition(fallback.first { $0.url == peers[2] }?.artifact?.download?.keeper == peers[1])
+print("PASS: unreadable download keeper replaced")
+var changedPeers = [String:String]()
+let changedKeeper = try DownloadAudit.scan(root: input, storage: store, now: Date(timeIntervalSinceNow: 864000),
+                                          issues: &changedPeers) { a,b,root in
+    if b == peers[0] && a == peers[2] { try Data(repeating: 92, count: 16384).write(to: b) }
+    return try DownloadAudit.identical(a,b,root: root)
+}
+precondition(changedPeers[peers[0].path] != nil)
+precondition(changedKeeper.first { $0.url == peers[0] }?.selectable == nil)
+precondition(changedKeeper.first { $0.url == peers[1] }?.retainedCopy != nil)
+precondition(changedKeeper.first { $0.url == peers[2] }?.artifact?.download?.keeper == peers[1])
+print("PASS: late change after first match rechecks healthy downloads")
+
+let changing = try write("Fresh.pkg", 47)
+let fixtureRows = try DownloadAudit.scan(root: input, storage: store, now: Date(timeIntervalSinceNow: 864000), issues: &issues)
+let freshItem = fixtureRows.first { $0.url == changing }!.artifact!
+var finalChecks = 0
+let lateDownload = try? store.moveSpecialty([freshItem], busy: { _ in
+    finalChecks += 1
+    if finalChecks == 2 { try Data([1]).write(to: changing.appendingPathExtension("part")) }
+    return false
+})
+let partialProtected = lateDownload == nil && fm.fileExists(atPath: changing.path)
+print("late partial marker protected", partialProtected)
+precondition(finalChecks == 2 && partialProtected)
+try write("Example/data.txt", 14)
+let zipBatch = try store.moveSpecialty([extracted], busy: { _ in false })
+precondition(!fm.fileExists(atPath: extracted.id) && fm.fileExists(atPath: txt.path))
+let restoredZIP = try store.restoreSpecialty(zipBatch)
+precondition(restoredZIP == 1 && fm.fileExists(atPath: extracted.id))
+print("PASS: matching extraction allows archive cleanup and restore")

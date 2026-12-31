@@ -14,7 +14,19 @@ enum DownloadArchive {
         return stem
     }
 
-    static func matches(_ file: URL, root: URL) -> Bool {
+    // Bind the streamed comparison to the exact extracted files used as evidence.
+    struct Evidence {
+        let root: URL
+        var files: [(URL, CleanupIdentity)] = []
+
+        func isCurrent() -> Bool {
+            files.allSatisfy { url, identity in
+                !Task.isCancelled && DownloadAudit.currentIdentity(url, under: root) == identity
+            }
+        }
+    }
+
+    static func matches(_ file: URL, root: URL, capture: (Evidence) -> Void = { _ in }) -> Bool {
         let stem = destination(file)
         var directory = stat()
         guard lstat(stem.path, &directory) == 0, directory.st_mode & S_IFMT == S_IFDIR,
@@ -49,14 +61,18 @@ enum DownloadArchive {
         var paths = Set<String>()
         var total: Int64 = 0
         var entries = 0
-        var matched = 0
+        var evidence = Evidence(root: root)
         let deadline = ProcessInfo.processInfo.systemUptime + 8
         var data = [UInt8](repeating: 0, count: 65536)
         var local = data
         while !Task.isCancelled && ProcessInfo.processInfo.systemUptime < deadline {
             var entry: Ptr?
             let code = next(reader, &entry)
-            if code == 1 { return matched > 0 }
+            if code == 1 {
+                guard !evidence.files.isEmpty, evidence.isCurrent() else { return false }
+                capture(evidence)
+                return true
+            }
             guard code == 0, let entry, encrypted(entry) == 0, link(entry) == nil,
                   let path = name(entry).flatMap({ String(validatingUTF8: $0) }),
                   !path.hasPrefix("/"), !path.contains("\\"), path.utf8.count < 1024,
@@ -89,7 +105,7 @@ enum DownloadArchive {
             }
             guard offset == info.st_size else { return false }
             total += offset
-            matched += 1
+            evidence.files.append((target, CleanupIdentity(info)))
         }
         return false
     }

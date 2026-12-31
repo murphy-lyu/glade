@@ -53,11 +53,11 @@ struct ScheduledCheckSnapshot: Codable, Sendable {
     var growth: [ScheduledProjectGrowth] {
         measurements.map { path, current in
             let change = previous[path].flatMap { earlier in
-                current.identity == earlier.identity && !current.partial && !earlier.partial
+                current.bytes >= 0 && earlier.bytes >= 0 && current.identity == earlier.identity && !current.partial && !earlier.partial
                     ? current.bytes - earlier.bytes : nil
             }
             return ScheduledProjectGrowth(id: path, name: URL(fileURLWithPath: path).lastPathComponent,
-                                          bytes: current.bytes, change: change, partial: current.partial)
+                                          bytes: max(0, current.bytes), change: change, partial: current.partial || current.bytes < 0)
         }.sorted {
             let first = $0.change ?? 0
             let second = $1.change ?? 0

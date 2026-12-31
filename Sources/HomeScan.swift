@@ -189,7 +189,8 @@ struct HomeScan: Sendable {
                     scan.artifacts += try await verify(paths.filter { !seen.contains($0.path) }, readOnly: !review.isEmpty)
                 }
             } else if review.isEmpty, category == .gradle {
-                if FileManager.default.fileExists(atPath: storage.source.path) {
+                var metadata = stat()
+                if lstat(storage.source.path, &metadata) == 0 || errno != ENOENT {
                     do {
                         let plan = try storage.preview()
                         if !plan.entries.isEmpty { scan.plans.append(plan) }
@@ -311,22 +312,43 @@ struct HomeBatch: Sendable {
             result.issues.append(.init(path: url.path, bytes: size, failed: failed, reason: reason))
         }
         do {
-            let targets = Set(files.map(\.id))
-            for file in files where file.kind.projectCopy {
-                guard let keeper = file.survivor, !targets.contains(keeper.url.path),
-                      !files.contains(where: { keeper.url.path.hasPrefix($0.id + "/") }) else {
-                    throw CleanupError(L("请保留解压目录或重复文件中的一份"))
+            // Validate the whole selection before splitting it into independent journals.
+            let paths = files.map(\.id) + plans.flatMap { plan in
+                plan.entries.map { plan.source.appendingPathComponent($0.name).path }
+            }
+            let targets = Set(paths)
+            var ancestors = Set<String>()
+            for path in paths {
+                var parent = (path as NSString).deletingLastPathComponent
+                while !parent.isEmpty && parent != "/" && ancestors.insert(parent).inserted {
+                    parent = (parent as NSString).deletingLastPathComponent
                 }
             }
-            // Do not move a file that is the only evidence for another selection.
-            for file in files {
-                guard let proof = file.download else { continue }
-                let conflicts = files.contains { other in
-                    if other.id == file.id { return false }
-                    if other.id == proof.keeper?.path { return true }
-                    return proof.extracted && other.id.hasPrefix(DownloadArchive.destination(file.url).path + "/")
+            guard targets.count == paths.count, targets.isDisjoint(with: ancestors) else {
+                throw CleanupError(L("请重新扫描。"))
+            }
+            func covered(_ url: URL) -> Bool {
+                var path = url.path
+                while !path.isEmpty && path != "/" {
+                    if targets.contains(path) { return true }
+                    path = (path as NSString).deletingLastPathComponent
                 }
-                if conflicts { throw CleanupError(L("请保留解压目录或重复文件中的一份")) }
+                return false
+            }
+            for file in files {
+                if file.kind.projectCopy && file.survivor.map({ covered($0.url) }) != false {
+                    throw CleanupError(L("请保留解压目录或重复文件中的一份"))
+                }
+                guard let proof = file.download else { continue }
+                if let keeper = proof.keeper, covered(keeper) {
+                    throw CleanupError(L("请保留解压目录或重复文件中的一份"))
+                }
+                if proof.extracted {
+                    let destination = DownloadArchive.destination(file.url)
+                    if covered(destination) || ancestors.contains(destination.path) {
+                        throw CleanupError(L("请保留解压目录或重复文件中的一份"))
+                    }
+                }
             }
         } catch {
             for item in files { record(item.url, item.bytes, false, error.localizedDescription) }

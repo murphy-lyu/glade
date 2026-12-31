@@ -16,6 +16,21 @@ enum HomeScanCheck {
         try Data("Signature: 8a477f597d28d172789f06886806bc55\n".utf8).write(to: root.appendingPathComponent("caches/CACHEDIR.TAG"))
         try Data([3] + Array(repeating: 0, count: 16)).write(to: cache.appendingPathComponent("build-cache-1.lock"))
         try Data("test".utf8).write(to: root.appendingPathComponent("METADATA"))
+        // A missing cache is normal. An inaccessible path must not look empty.
+        func probeStore(_ parent: String) -> CleanupStorage {
+            let base = root.appendingPathComponent(parent)
+            return CleanupStorage(source: base.appendingPathComponent("build-cache-1"), trash: trash,
+                                  journal: base.appendingPathComponent("Cleanup"), usesSystemTrash: false)
+        }
+        let missingStore = probeStore("absent")
+        let absent = try await HomeScan.inspect([.gradle], storage: missingStore, project: nil, review: [], home: root)
+        let noHistory = try missingStore.issueHistory()
+        precondition(!absent.partial && noHistory.reports.isEmpty)
+        let invalidStore = probeStore("METADATA")
+        let invalidScan = try await HomeScan.inspect([.gradle], storage: invalidStore, project: nil, review: [], home: root)
+        let failedRead = (try? invalidStore.issueHistory()) == nil
+        print("invalid path reported", invalidScan.hasIssue(.gradle), failedRead)
+        precondition(invalidScan.hasIssue(.gradle) && failedRead)
         // A file at a project or Gradle discovery level is not a failed directory read.
         let discoveryHome = root.resolvingSymlinksInPath()
         let project = discoveryHome.appendingPathComponent("Developer/Example")
@@ -126,6 +141,19 @@ enum HomeScanCheck {
         try Data("{}".utf8).write(to: journal.journal.appendingPathComponent("broken.issues"))
         let history = try journal.issueHistory()
         precondition(history.unreadable == 1 && history.reports.count == 2 && history.reports.flatMap(\.issues).count == 2001)
+        let overflow = CleanupReport(issues: [
+            .init(path: "one", bytes: .max, failed: true, reason: "fixture"),
+            .init(path: "two", bytes: 1, failed: true, reason: "fixture")
+        ])
+        try journal.saveIssues(overflow)
+        var page = CleanupReport(moved: .max, issues: [.init(path: "three", bytes: 1, failed: true, reason: "fixture")])
+        try journal.saveIssues(page)
+        page.moved = 1
+        try journal.saveIssues(page)
+        let checkedHistory = try journal.issueHistory()
+        precondition(checkedHistory.unreadable == 3 && checkedHistory.reports.count == 3)
+        precondition(checkedHistory.reports.allSatisfy { !$0.summary.isEmpty })
+        print("PASS: invalid sizes and overflowing history pages isolated")
         var partial = HomeScan()
         partial.projects = [ProjectProducts(root: root)]
         partial.projects[0].incomplete = true
@@ -135,6 +163,19 @@ enum HomeScanCheck {
         defer { defaults.removePersistentDomain(forName:suite) }
         defaults.set(["gradle"], forKey:ScanCategory.key)
         let model = ScanModel(cleanup:store, defaults:defaults)
+        let projectRoot = root.appendingPathComponent("TestProject", isDirectory: true)
+        try files.createDirectory(at: projectRoot, withIntermediateDirectories: false)
+        let key = "projectSpaceBaselinesV1"
+        let baseline = ProjectSpaceSnapshot(try ProjectUsage.scan(projectRoot))
+        defaults.set(try JSONEncoder().encode(["incorrect-key": baseline]), forKey: key)
+        model.scanProject(projectRoot)
+        while model.projectRunning { await Task.yield() }
+        let saved = try JSONDecoder().decode([String: ProjectSpaceSnapshot].self, from: defaults.data(forKey: key)!)
+        precondition(saved.count == 1 && saved[projectRoot.standardizedFileURL.path]?.validSizes == true)
+        model.scanProject(projectRoot)
+        while model.projectRunning { await Task.yield() }
+        precondition(model.projectSpace?.change == 0)
+        print("PASS: isolated project baseline drops conflicting record keys")
         var feedback = [TaskFeedback]()
         model.taskFeedback = { if let value = $0 { feedback.append(value) } }
         let cancelStart = ContinuousClock.now
@@ -156,6 +197,29 @@ enum HomeScanCheck {
         model.scan()
         while model.running { try await Task.sleep(for:.milliseconds(20)) }
         precondition(model.report?.replacedCount == 1)
+        // The scan selected the rebuilt entry. Change it before cleanup so
+        // the model publishes a real partial result, then restore nothing.
+        try Data([1, 2, 3]).write(to: rebuilt)
+        model.performCleanup()
+        while model.cleanupRunning { await Task.yield() }
+        precondition(model.incompleteMove && model.freeSpaceChange != nil)
+        model.loadCleanupReceipts(androidRoots: [root], downloadDirectory: root)
+        while model.cleanupRunning { await Task.yield() }
+        precondition(model.incompleteMove && model.freeSpaceChange != nil)
+        model.runAndroidRestore(finishOnly: false) { (.failure(CleanupError("restore blocked")), .init()) }
+        while model.cleanupRunning { await Task.yield() }
+        precondition(model.cleanupMessage == "restore blocked")
+        print("previous warning and delta after failed restore", model.incompleteMove, model.freeSpaceChange != nil)
+        precondition(!model.incompleteMove && model.freeSpaceChange == nil)
+        model.applyScan(HomeScan(plans: [fresh]))
+        model.performCleanup()
+        while model.cleanupRunning { await Task.yield() }
+        precondition(model.incompleteMove && model.freeSpaceChange != nil)
+        model.runAndroidRestore(finishOnly: true) { (.success(.complete), .init()) }
+        while model.cleanupRunning { await Task.yield() }
+        print("previous warning and delta after finalization", model.incompleteMove, model.freeSpaceChange != nil)
+        precondition(!model.incompleteMove && model.freeSpaceChange == nil)
+        precondition(model.cleanupMessage == L("已原位恢复 Android 系统镜像。"))
         print("Home scan passed: scope, defaults, aggregate, 128/129, excluded archive, restore")
     }
 }

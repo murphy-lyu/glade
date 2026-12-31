@@ -47,7 +47,9 @@ enum DownloadAudit {
         }
     }
 
-    private static func directory(_ url: URL, root: URL) -> Bool {
+    enum FileExclusion { case project, permission }
+
+    private static func directory(_ url: URL, root: URL, excluded: ((FileExclusion) -> Void)? = nil) -> Bool {
         var info = stat(), base = stat()
         guard lstat(root.path, &base) == 0, lstat(url.path, &info) == 0,
               info.st_mode & S_IFMT == S_IFDIR, info.st_dev == base.st_dev, info.st_uid == geteuid(),
@@ -58,17 +60,24 @@ enum DownloadAudit {
         defer { close(fd) }
         for name in [".git", ".hg", ".svn", "package.json", "build.gradle", "build.gradle.kts", "Package.swift"] {
             var marker = stat()
-            if fstatat(fd, name, &marker, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT { return false }
+            if fstatat(fd, name, &marker, AT_SYMLINK_NOFOLLOW) == 0 {
+                excluded?(.project)
+                return false
+            }
+            if errno != ENOENT {
+                if errno == EACCES || errno == EPERM { excluded?(.permission) }
+                return false
+            }
         }
         return true
     }
 
     // Check every parent. Do not follow links or materialize cloud placeholders.
-    static func localFile(_ url: URL, under root: URL) -> Int32 {
+    static func localFile(_ url: URL, under root: URL, excluded: ((FileExclusion) -> Void)? = nil) -> Int32 {
         guard url.path.hasPrefix(root.path + "/"), !url.pathComponents.contains(".."), !url.pathComponents.contains(".") else { return -1 }
         var parent = url.deletingLastPathComponent()
         while true {
-            guard directory(parent, root: root) else { return -1 }
+            guard directory(parent, root: root, excluded: excluded) else { return -1 }
             if parent.path == root.path { break }
             parent.deleteLastPathComponent()
         }
@@ -77,7 +86,10 @@ enum DownloadAudit {
               named.st_dev == base.st_dev, named.st_mode & S_IFMT == S_IFREG, named.st_nlink == 1,
               named.st_uid == geteuid(), named.st_flags & UInt32(SF_DATALESS) == 0 else { return -1 }
         let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY)
-        guard fd >= 0 else { return -1 }
+        guard fd >= 0 else {
+            if errno == EACCES || errno == EPERM { excluded?(.permission) }
+            return -1
+        }
         guard fstat(fd, &actual) == 0, CleanupIdentity(named) == CleanupIdentity(actual) else { close(fd); return -1 }
         return fd
     }
@@ -94,29 +106,142 @@ enum DownloadAudit {
         }
     }
 
-    static func identical(_ a: URL, _ b: URL, root: URL) -> Bool {
+    struct ComparisonFailure: LocalizedError {
+        let url: URL
+        var errorDescription: String? { L("无法核对文件内容，已保留") }
+    }
+
+    struct Comparison {
+        var copies = [URL: URL]()
+        var withheld = Set<URL>()
+        var changed = Set<URL>()
+    }
+
+    // Only publish a copy if its keeper survived the entire comparison.
+    // If the keeper fails, compare the healthy peers again against a new one.
+    static func compareGroup(_ files: [SpecialtyArtifact], root: URL, issues: inout [String:String],
+                             using compare: (URL, URL, URL) throws -> Bool) throws -> Comparison {
+        let urls = files.map(\.url)
+        let identities = Dictionary(files.map { ($0.url, $0.identity) }, uniquingKeysWith: { first, _ in first })
+        func unchanged(_ url: URL) -> Bool {
+            var info = stat()
+            return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+                && CleanupIdentity(info) == identities[url]
+        }
+        var result = Comparison()
+        guard urls.count > 1 else { return result }
+        var remaining = urls
+        var attempts = 0
+        while remaining.count > 1 {
+            let keeper = remaining[0]
+            var matched = [URL]()
+            var retry = false
+            for (index, url) in remaining.enumerated().dropFirst() {
+                try Task.checkCancellation()
+                attempts += 1
+                guard attempts <= 2 * urls.count else {
+                    issues[root.path] = L("达到文件核验上限，部分文件未检查")
+                    result.withheld.formUnion(remaining)
+                    return result
+                }
+                do {
+                    // Byte equality alone cannot tell which side changed since hashing.
+                    guard unchanged(keeper) else { throw ComparisonFailure(url: keeper) }
+                    guard unchanged(url) else { throw ComparisonFailure(url: url) }
+                    let equal = try compare(url, keeper, root)
+                    guard unchanged(keeper) else { throw ComparisonFailure(url: keeper) }
+                    guard unchanged(url) else { throw ComparisonFailure(url: url) }
+                    if equal { matched.append(url) }
+                    else { result.changed.insert(url) }
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    let failed = (error as? ComparisonFailure)?.url
+                    let lostKeeper = failed == keeper || !unchanged(keeper)
+                    issues[(lostKeeper ? keeper : url).path] = L("无法核对文件内容，已保留")
+                    if lostKeeper {
+                        result.withheld.insert(keeper)
+                        remaining = matched + remaining[index...]
+                        retry = true
+                        break
+                    }
+                    result.withheld.insert(url)
+                    if failed != url { result.withheld.insert(keeper) }
+                }
+            }
+            if retry { continue }
+            for url in matched { result.copies[url] = keeper }
+            if matched.isEmpty && !result.withheld.isEmpty { result.withheld.insert(keeper) }
+            return result
+        }
+        result.withheld.formUnion(remaining)
+        return result
+    }
+
+    // Only a completed comparison can report different contents. An I/O
+    // failure or a changing file is not evidence that either file is unique.
+    static func identical(_ a: URL, _ b: URL, root: URL) throws -> Bool {
+        try Task.checkCancellation()
+        let failure = CleanupError(L("无法核对文件内容，已保留"))
         let left = localFile(a, under: root)
-        guard left >= 0 else { return false }
+        guard left >= 0 else { throw ComparisonFailure(url: a) }
         defer { close(left) }
         let right = localFile(b, under: root)
-        guard right >= 0 else { return false }
+        guard right >= 0 else { throw ComparisonFailure(url: b) }
         defer { close(right) }
-        var x = [UInt8](repeating: 0, count: 262144), y = x
         var l = stat(), r = stat()
-        guard fstat(left, &l) == 0, fstat(right, &r) == 0, l.st_ino != r.st_ino, l.st_size == r.st_size else { return false }
-        while !Task.isCancelled {
-            let n = read(left, &x, x.count)
-            guard n >= 0, read(right, &y, y.count) == n, x.prefix(n).elementsEqual(y.prefix(n)) else { return false }
-            if n == 0 { return true }
+        guard fstat(left, &l) == 0 else { throw ComparisonFailure(url: a) }
+        guard fstat(right, &r) == 0 else { throw ComparisonFailure(url: b) }
+        guard l.st_ino != r.st_ino || l.st_dev != r.st_dev else { throw failure }
+        let first = CleanupIdentity(l), second = CleanupIdentity(r)
+        var equal = l.st_size == r.st_size
+        var remaining = l.st_size
+        var x = [UInt8](repeating: 0, count: 262144), y = x
+        while equal && remaining > 0 {
+            try Task.checkCancellation()
+            let count = min(Int(remaining), x.count)
+            guard read(left, &x, count) == count else { throw ComparisonFailure(url: a) }
+            guard read(right, &y, count) == count else { throw ComparisonFailure(url: b) }
+            equal = x.prefix(count).elementsEqual(y.prefix(count))
+            remaining -= Int64(count)
         }
-        return false
+        try Task.checkCancellation()
+        guard fstat(left, &l) == 0, first == CleanupIdentity(l),
+              lstat(a.path, &l) == 0, first == CleanupIdentity(l) else { throw ComparisonFailure(url: a) }
+        guard fstat(right, &r) == 0, second == CleanupIdentity(r),
+              lstat(b.path, &r) == 0, second == CleanupIdentity(r) else { throw ComparisonFailure(url: b) }
+        return equal
     }
 
     static func duplicateReason(keeper: URL, root: URL) -> String {
         L("内容相同 · 保留 %@", String(keeper.path.dropFirst(root.path.count + 1)))
     }
 
-    static func validate(_ item: SpecialtyArtifact) -> Bool {
+    // Bind the comparison to the retained file across slow occupancy checks.
+    // A missing or replaced keeper must not turn a duplicate into the last copy.
+    static func keeperIdentity(_ proof: DownloadProof) -> CleanupIdentity? {
+        guard let keeper = proof.keeper else { return nil }
+        return currentIdentity(keeper, under: proof.root)
+    }
+
+    static func currentIdentity(_ url: URL, under root: URL) -> CleanupIdentity? {
+        let fd = localFile(url, under: root)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return nil }
+        return CleanupIdentity(info)
+    }
+
+    static func hasNoPartialDownload(_ item: SpecialtyArtifact) -> Bool {
+        guard item.kind.isDownload else { return true }
+        for suffix in [".part",".crdownload",".download",".aria2"] {
+            var sibling = stat()
+            if lstat(item.id + suffix, &sibling) == 0 || errno != ENOENT { return false }
+        }
+        return true
+    }
+
+    static func validate(_ item: SpecialtyArtifact, capture: (DownloadArchive.Evidence) -> Void = { _ in }) -> Bool {
         if item.kind.document { return DocumentAudit.validate(item) }
         guard let proof = item.download else { return !item.kind.isDownload }
         guard item.kind.isDownload, ["Downloads","Desktop"].contains(proof.root.lastPathComponent),
@@ -126,12 +251,9 @@ enum DownloadAudit {
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, CleanupIdentity(info) == item.identity else { return false }
-        for suffix in [".part",".crdownload",".download",".aria2"] {
-            var sibling = stat()
-            if lstat(item.id + suffix, &sibling) == 0 || errno != ENOENT { return false }
-        }
-        if let keeper = proof.keeper { return identical(item.url, keeper, root: proof.root) }
-        return !proof.extracted || DownloadArchive.matches(item.url, root: proof.root)
+        guard hasNoPartialDownload(item) else { return false }
+        if let keeper = proof.keeper { return (try? identical(item.url, keeper, root: proof.root)) == true }
+        return !proof.extracted || DownloadArchive.matches(item.url, root: proof.root, capture: capture)
     }
 
     private static func inventory(_ root: URL, now: Date, issues: inout [String:String]) throws -> [File] {
@@ -197,7 +319,8 @@ enum DownloadAudit {
     }
 
     static func scan(root: URL, storage: CleanupStorage, now: Date = .now,
-                     issues: inout [String:String], digests: ScanDigests? = nil) throws -> [SpecialtyCandidate] {
+                     issues: inout [String:String], digests: ScanDigests? = nil,
+                     compareFiles: (URL, URL, URL) throws -> Bool = identical) throws -> [SpecialtyCandidate] {
         let files = try inventory(root, now: now, issues: &issues).sorted {
             if $0.info.st_size != $1.info.st_size { return $0.info.st_size > $1.info.st_size }
             if $0.numberedCopy != $1.numberedCopy { return !$0.numberedCopy }
@@ -210,7 +333,7 @@ enum DownloadAudit {
         }
         var snapshots: [URL:SpecialtyArtifact] = [:]
         var failures: [URL:String] = [:]
-        var groups: [String:[URL]] = [:]
+        var groups: [String:[SpecialtyArtifact]] = [:]
         var rows: [SpecialtyCandidate] = []
         var budget: Int64 = 16 * 1024 * 1024 * 1024
         var selected: [File] = []
@@ -248,7 +371,11 @@ enum DownloadAudit {
             }
             guard snapshot.identity == CleanupIdentity(file.info), snapshot.bytes > 0 else { continue }
             snapshots[file.url] = snapshot
-            if file.reason == nil && file.kind != .downloadArchive { groups[snapshot.fingerprint, default: []].append(file.url) }
+            if file.reason == nil && file.kind != .downloadArchive { groups[snapshot.fingerprint, default: []].append(snapshot) }
+        }
+        var comparisons = [String: Comparison]()
+        for (key, group) in groups where group.count > 1 {
+            comparisons[key] = try compareGroup(group, root: root, issues: &issues, using: compareFiles)
         }
         for file in files {
             try Task.checkCancellation()
@@ -292,13 +419,20 @@ enum DownloadAudit {
                 guard !Task.isCancelled, DownloadArchive.matches(url, root: root) else { manual(L("未核实完整解压内容")); continue }
                 extracted = true
                 detail = L("已与解压目录逐文件核对")
-            } else if let group = groups[snapshot.fingerprint], group.count > 1, let other = group.first {
-                guard other != url else {
+            } else if let comparison = comparisons[snapshot.fingerprint] {
+                if comparison.withheld.contains(url) {
+                    add(L("无法核对文件内容，已保留"))
+                    continue
+                }
+                if comparison.changed.contains(url) {
+                    add(L("文件或保留副本已变化"))
+                    continue
+                }
+                guard let other = comparison.copies[url] else {
                     add(L("保留副本，避免同时移除"))
                     rows[rows.count - 1].retainedCopy = snapshot
                     continue
                 }
-                guard identical(url, other, root: root) else { add(L("正在使用或无法确认状态")); continue }
                 keeper = other
                 detail = duplicateReason(keeper: other, root: root)
                 recommended = file.kind == .installer && snapshots[other]?.kind == .installer

@@ -9,6 +9,10 @@ struct ProjectSpaceSnapshot: Codable, Sendable {
     let partial: Bool
     let folders: [String: Int64]
 
+    var validSizes: Bool {
+        bytes >= 0 && folders.values.allSatisfy { $0 >= 0 && $0 <= bytes }
+    }
+
     init(_ usage: ProjectUsage, now: Date = .now) {
         let rootFolder = usage.folders[0]
         root = rootFolder.url.path
@@ -57,7 +61,7 @@ struct ProjectSpaceReport: Encodable, Sendable {
     init(usage: ProjectUsage, previous: ProjectSpaceSnapshot?, now: Date = .now) {
         let snapshot = ProjectSpaceSnapshot(usage, now: now)
         self.snapshot = snapshot
-        if let previous, previous.root == snapshot.root, previous.identity == snapshot.identity,
+        if let previous, previous.validSizes, previous.root == snapshot.root, previous.identity == snapshot.identity,
            previous.measuredAt < snapshot.measuredAt, !previous.partial, !snapshot.partial {
             previousAt = previous.measuredAt
             change = snapshot.bytes - previous.bytes

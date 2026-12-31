@@ -116,7 +116,7 @@ import Foundation
         let restoredFiles = try ProjectProducts.scan(root,storage:storage,paths:[]).products
         let pair = Array(restoredFiles.filter { $0.kind == .swiftModules }.prefix(2))
         var observer: Int32 = -1
-        let direct = try storage.specialtyStore.moveSpecialty(pair) { item in
+        let direct = try storage.specialtyStore.moveSpecialty(pair, busy: { item in
             if item.id == pair[1].id && !fm.fileExists(atPath:pair[0].id) {
                 let batches = try fm.contentsOfDirectory(at:storage.trash,includingPropertiesForKeys:nil)
                 for batch in batches {
@@ -125,7 +125,7 @@ import Foundation
                 }
             }
             return false
-        }
+        })
         precondition(observer >= 0 && pair.allSatisfy { !fm.fileExists(atPath:$0.id) })
         close(observer)
         let pairCount = try storage.specialtyStore.restoreSpecialty(direct)
@@ -151,10 +151,54 @@ import Foundation
         try write("Documents/mapping.txt",data)
         try write("Documents/classes.jar",data)
         let docs = try DocumentAudit.scan(home:home,scope:[.duplicates,.largeFiles],storage:storage,issues:&issues,threshold:1000000)
+        let tracked = home.appendingPathComponent(repo + "/Tracked.pdf")
+        print("protected sample reported as error", issues[tracked.path] != nil)
+        precondition(issues[tracked.path] == nil)
+        precondition(docs.contains { $0.url.path == tracked.path && $0.selectable == nil && $0.reason == L("项目文件，已保护") })
         precondition(docs.filter { ["mapping.txt","classes.jar"].contains($0.url.lastPathComponent) && $0.selectable == nil }.count == 3)
         let selectable = docs.compactMap(\.selectable)
         precondition(selectable.count == 2 && selectable.filter { $0.kind == .largeDocument }.count == 1)
         let duplicate = selectable.first { $0.kind == .duplicateDocument }!
+        let survivor = duplicate.survivor!.url
+        let equal = try DownloadAudit.identical(duplicate.url, survivor, root: home)
+        let different = try DownloadAudit.identical(duplicate.url, home.appendingPathComponent("Documents/Different.pdf"), root: home)
+        precondition(equal && !different)
+        let missing = home.appendingPathComponent("Documents/absent.pdf")
+        do {
+            _ = try DownloadAudit.identical(duplicate.url, missing, root: home)
+            preconditionFailure("missing file counted as different")
+        } catch let error as DownloadAudit.ComparisonFailure { precondition(error.url == missing) }
+        var failures = [String:String]()
+        let heldDocs = try DocumentAudit.scan(home: home, scope: [.duplicates, .largeFiles], storage: storage,
+                                           issues: &failures, threshold: 1000000) { a, _, root in
+            try DownloadAudit.identical(a, missing, root: root)
+        }
+        precondition(failures[duplicate.id] != nil)
+        let heldPair = heldDocs.filter { $0.url == duplicate.url || $0.url == survivor }
+        precondition(heldPair.count == 2 && heldPair.allSatisfy { $0.selectable == nil })
+        var cancelled = [String:String]()
+        do {
+            _ = try DocumentAudit.scan(home: home, scope: [.duplicates], storage: storage, issues: &cancelled) { _, _, _ in
+                throw CancellationError()
+            }
+            preconditionFailure("comparison cancellation swallowed")
+        } catch is CancellationError {}
+        precondition(cancelled.isEmpty)
+        print("PASS: final comparison distinguishes equal, different, read failure and cancellation")
+        let third = home.appendingPathComponent("Documents/Third.pdf")
+        try data.write(to: third)
+        var peerIssues = [String:String]()
+        let peers = try DocumentAudit.scan(home: home, scope: [.duplicates,.largeFiles], storage: storage,
+                                           issues: &peerIssues, threshold: 1000000) { a,b,root in
+            if b == survivor { throw DownloadAudit.ComparisonFailure(url: b) }
+            return try DownloadAudit.identical(a,b,root: root)
+        }
+        let copies = peers.compactMap(\.selectable).filter { $0.kind == .duplicateDocument }
+        precondition(peerIssues[survivor.path] != nil && peerIssues[third.path] == nil && peerIssues[duplicate.id] == nil)
+        precondition(copies.count == 1 && copies[0].url == third && copies[0].survivor?.url == duplicate.url)
+        precondition(!peers.contains { $0.url == survivor && $0.selectable != nil })
+        try fm.removeItem(at: third)
+        print("PASS: unreadable keeper replaced, two healthy documents compared")
         let suite = UUID().uuidString
         let defaults = UserDefaults(suiteName:suite)!
         defer { defaults.removePersistentDomain(forName:suite) }
@@ -174,6 +218,21 @@ import Foundation
         let candidate = refresh.first!.selectable!
         try altered.write(to:candidate.survivor!.url)
         precondition(HomeBatch(plans:[],files:[candidate]).move(using:storage).0 == 0)
+        try data.write(to: survivor)
+        try data.write(to: duplicate.url)
+        try data.write(to: third)
+        var changes = [String:String]()
+        let stable = try DocumentAudit.scan(home: home, scope: [.duplicates,.largeFiles], storage: storage,
+                                            issues: &changes, threshold: 1000000) { a,b,root in
+            if b == survivor { try altered.write(to: b) }
+            return try DownloadAudit.identical(a,b,root: root)
+        }
+        let confirmed = stable.compactMap(\.selectable).filter { $0.kind == .duplicateDocument }
+        precondition(changes[survivor.path] != nil && confirmed.count == 1)
+        precondition(confirmed[0].url == third && confirmed[0].survivor?.url == duplicate.url)
+        precondition(!stable.contains { $0.url == survivor && $0.selectable != nil })
+        try data.write(to: survivor)
+        print("PASS: readable modified document replaced as keeper")
         print("PASS: custom roots, protected background, symlinks, JAR and PCM checks, mixed content, hard links, duplicates, manual confirmation, survivor changes and restore")
     }
 }

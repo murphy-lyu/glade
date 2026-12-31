@@ -192,6 +192,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         }
         scheduledChecks.showSettings = { [weak self] in self?.openPreferences(.scheduled) }
         if !model.specialtyReadOnly {
+            model.checkInterruptedBackups()
             scheduledChecks.showResults = { [weak self] in
                 guard let self else { return }
                 if self.popover.isShown { self.popover.contentViewController?.view.window?.makeKeyAndOrderFront(nil) }
@@ -418,16 +419,17 @@ final class ScanModel: ObservableObject {
     private let defaults: UserDefaults
     var batch: HomeBatch { (report ?? HomeScan()).batch(selection) }
     @Published private(set) var cleanupReceipts: [CleanupReceipt] = []
-    private enum CleanupActivity { case preview, move, restore, history }
+    private enum CleanupActivity { case preview, move, restore, history, discardBackup }
     @Published private var cleanupActivity: CleanupActivity?
+    private var messageFromRestore = false
     @Published private(set) var cleanupMessage: String?
     @Published private(set) var issueReports = [CleanupReport]()
     @Published private(set) var cleanupHistoryMessage: String?
     @Published private(set) var offersRescan = false
     var cleanupRunning: Bool { cleanupActivity != nil }
-    var cleanupHistoryRunning: Bool { cleanupActivity == .history || cleanupActivity == .restore }
+    var cleanupHistoryRunning: Bool { cleanupActivity == .history || cleanupActivity == .restore || cleanupActivity == .discardBackup }
     var cleanupMoving: Bool { cleanupActivity == .move }
-    var cleanupWriting: Bool { cleanupMoving || cleanupActivity == .restore }
+    var cleanupWriting: Bool { cleanupMoving || cleanupActivity == .restore || cleanupActivity == .discardBackup }
     @Published private(set) var specialtyReceipts: [SpecialtyReceipt] = []
     let specialtyReviewPaths: [URL]
     var specialtyReadOnly: Bool { !specialtyReviewPaths.isEmpty }
@@ -513,8 +515,9 @@ final class ScanModel: ObservableObject {
     @Published private(set) var androidRecoveryItem: String?
     @Published private(set) var androidRecovery: AndroidImageCatalog.RecoveryArchive?
     @Published private(set) var androidRecoveryError: String?
-    @Published private(set) var androidReceipts: [AndroidImageRemoval.Receipt] = []
-    private var androidRecoveryTask: Task<Void, Never>?
+    @Published private(set) var interruptedDownloads: [AndroidImageCatalog.Temporary] = [] { didSet { downloadRevision &+= 1 } }
+    @Published private(set) var androidHistory = AndroidImageRemoval.History() { didSet { backupRevision &+= 1 } }
+    @Published private var androidRecoveryTask: Task<Void, Never>?
     func prepareAndroidRecovery(_ item: DevelopmentCleanupItem) {
         guard !specialtyReadOnly, androidRecoveryTask == nil, !developmentLoading, !cleanupRunning, !running, item.canPreview,
               let package = item.androidPackage, let source = item.androidRecoverySource else { return }
@@ -526,8 +529,22 @@ final class ScanModel: ObservableObject {
         androidRecoveryTask = Task {
             defer { androidRecoveryTask = nil }
             do {
-                let archive = try await AndroidImageCatalog.prepareRecovery(package, expected: source,
-                    in: FileManager.default.temporaryDirectory)
+                let lookup = Task.detached(priority: .utility) {
+                    try AndroidImageRemoval.savedArchive(for: item)
+                }
+                let saved = try await withTaskCancellationHandler {
+                    try await lookup.value
+                } onCancel: {
+                    lookup.cancel()
+                }
+                try Task.checkCancellation()
+                let archive: AndroidImageCatalog.RecoveryArchive
+                if let saved {
+                    archive = saved
+                } else {
+                    archive = try await AndroidImageCatalog.prepareRecovery(package, expected: source,
+                        in: FileManager.default.temporaryDirectory)
+                }
                 do {
                     let inventory = Task.detached(priority: .utility) {
                         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -601,67 +618,146 @@ final class ScanModel: ObservableObject {
                       android: developmentItems?.first { $0.id == selectedAndroidID && canSelectAndroid($0) })
     }
 
-    func confirmRemoval(_ request: HomeSelection) {
+    func confirmRemoval(_ request: HomeSelection,
+                        lookup: @escaping @Sendable ([DevelopmentCleanupItem]) async throws -> [DevelopmentCleanupItem] = {
+                            try await AppleRuntimeCatalog.annotate($0)
+                        }) {
         guard !running, !cleanupRunning, !specialtyReadOnly, !developmentLoading,
               !request.systemItems.isEmpty, request.matches(homeSelection),
               request.android?.id == selectedAndroidID,
               Set(request.runtimes.map(\.id)) == runtimeSelection else { return }
         let recovery = androidRecovery
         let stop = DispatchWorkItem {}
-        if request.trash.count > 0 { stopRequest = stop }
+        stopRequest = stop
         lastMoved.removeAll()
         lastMovedBytes = nil
         runCleanup(activity: .move, refreshScope: .disk) { storage in
             var messages = [String]()
-            var movedBytes: Int64?
-            var receipts: [AndroidImageRemoval.Receipt]?
+            var trashResult: CleanupReport?
+            var receipts: AndroidImageRemoval.History?
             do {
-                let checked = request.runtimes.isEmpty ? [] : try await AppleRuntimeCatalog.annotate(request.runtimes)
+                let checked = request.runtimes.isEmpty ? [] : try await lookup(request.runtimes)
+                guard !stop.isCancelled else { throw CleanupError.stopped }
                 guard checked.count == request.runtimes.count, checked.allSatisfy(\.runtimeSelectable) else {
                     throw CleanupError(L("保留：Apple 索引未能确认同一构建与架构。"))
                 }
                 // Stop at the first failure. Never proceed to irreversible removal after a partial move.
                 if request.trash.count > 0 {
                     let result = request.trash.execute(using: storage, stop: { stop.isCancelled })
-                    movedBytes = result.movedBytes
+                    trashResult = result
                     messages.append(result.summary)
-                    guard !result.logFailed, result.issues.isEmpty, result.moved == request.trash.count else { throw CleanupError(L("请核对清理记录。")) }
+                    guard !result.logFailed, result.issues.isEmpty, result.moved == request.trash.count else {
+                        if stop.isCancelled && !result.logFailed && !result.issues.contains(where: \.failed) {
+                            throw CleanupError.stopped
+                        }
+                        throw CleanupError(L("请核对清理记录。"))
+                    }
                 }
-                guard !stop.isCancelled else { throw CleanupError(L("已停止，未处理")) }
+                guard !stop.isCancelled else { throw CleanupError.stopped }
                 if let image = request.android {
                     guard let recovery else { throw CleanupError(L("请重新扫描。")) }
-                    defer { receipts = AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()) }
-                    _ = try AndroidImageRemoval.remove(image, recovery: recovery, home: FileManager.default.homeDirectoryForCurrentUser)
+                    defer { receipts = AndroidImageRemoval.history(in: AndroidSystemImages.recoverySDKRoots()) }
+                    _ = try AndroidImageRemoval.remove(image, recovery: recovery, home: FileManager.default.homeDirectoryForCurrentUser,
+                                                       stop: { stop.isCancelled })
                     messages.append(L("已卸载 Android 系统镜像，可从清理记录恢复。"))
                 }
                 if !checked.isEmpty {
-                    guard !stop.isCancelled else { throw CleanupError(L("已停止，未处理")) }
-                    let count = try AppleSimulatorRuntimes.remove(checked)
+                    let count = try AppleSimulatorRuntimes.remove(checked, stop: { stop.isCancelled })
                     messages.append(L("已移除 %@ 个运行时。", count.formatted()))
                 }
             } catch {
                 messages.append(error.localizedDescription)
-                return (messages.joined(separator: " "), receipts, false, movedBytes)
+                return (messages.joined(separator: " "), receipts, false, trashResult)
             }
-            return (messages.joined(separator: " "), receipts, true, movedBytes)
+            return (messages.joined(separator: " "), receipts, true, trashResult)
         } finished: { message, receipts, success, moved in
-            self.lastMovedBytes = moved
-            if moved != nil && success { self.lastMoved = request.trash.identities() }
+            // A later system removal can stop after a successful file batch.
+            self.lastMovedBytes = moved?.movedBytes
+            if let moved { self.lastMoved = request.trash.identities(excluding: moved.issues) }
             self.moveFeedback = .cleanup(success ? message : nil, partial: message)
-            if let receipts { self.androidReceipts = receipts }
+            if let receipts { self.androidHistory = receipts }
             self.cleanupMessage = message
         }
     }
 
-    func restoreAndroidImage(_ receipt: AndroidImageRemoval.Receipt) {
-        guard !specialtyReadOnly, !cleanupRunning, !running else { return }
-        runCleanup(activity: .restore, refreshScope: .disk) { _ in
-            let result = Result { try AndroidImageRemoval.restore(receipt) }
-            return (result, AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()))
+    // A restore refreshes only Android history. A download discard refreshes
+    // only temporary files. Neither supersedes the other half of a launch probe.
+    private var downloadRevision: UInt64 = 0
+    private var backupRevision: UInt64 = 0
+    @discardableResult
+    func checkInterruptedBackups(probe: @escaping @Sendable () async -> (AndroidImageRemoval.History, [AndroidImageCatalog.Temporary]) = {
+        (AndroidImageRemoval.history(in: AndroidSystemImages.recoverySDKRoots(environment: [:]), summaryOnly: true),
+         AndroidImageCatalog.Temporary.interrupted())
+    }) -> Task<Void, Never>? {
+        guard !specialtyReadOnly else { return nil }
+        backupRevision &+= 1
+        downloadRevision &+= 1
+        let revision = backupRevision
+        let downloadSnapshot = downloadRevision
+        return Task {
+            let (records, downloads) = await Task.detached(priority: .utility, operation: probe).value
+            guard !Task.isCancelled else { return }
+            if revision == backupRevision { androidHistory = records }
+            if downloadSnapshot == downloadRevision { interruptedDownloads = downloads }
+        }
+    }
+
+    func abandonDownload(_ download: AndroidImageCatalog.Temporary) {
+        guard !specialtyReadOnly, !cleanupRunning, !running, !developmentLoading else { return }
+        runCleanup(activity: .discardBackup) { _ in
+            try download.abandon { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+            return AndroidImageCatalog.Temporary.interrupted()
+        } finished: { remaining in
+            self.interruptedDownloads = remaining
+            self.cleanupHistoryMessage = L("临时归档已移到废纸篓。")
+        }
+    }
+
+    func abandonAndroidBackup(_ receipt: AndroidImageRemoval.Receipt) {
+        guard !specialtyReadOnly, !cleanupRunning, !running, !developmentLoading else { return }
+        runCleanup(activity: .discardBackup) { _ in
+            let result = Result {
+                try AndroidImageRemoval.abandon(receipt, trash: { folder in
+                    try FileManager.default.trashItem(at: folder, resultingItemURL: nil)
+                })
+            }
+            return (result, AndroidImageRemoval.history(in: AndroidSystemImages.recoverySDKRoots()))
         } finished: { result, receipts in
-            self.androidReceipts = receipts
+            self.androidHistory = receipts
             switch result {
-            case .success: self.cleanupMessage = L("已原位恢复 Android 系统镜像。")
+            case .success:
+                if self.androidRecoveryItem == receipt.item.id,
+                   self.androidRecovery?.file.deletingLastPathComponent().lastPathComponent == receipt.id.uuidString
+                    || self.androidRecovery == nil {
+                    self.discardAndroidRecovery()
+                }
+                self.cleanupHistoryMessage = L("备份已移到废纸篓，清空后释放空间。")
+            case .failure(let error): self.cleanupHistoryMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func restoreAndroidImage(_ receipt: AndroidImageRemoval.Receipt, finishOnly: Bool = false) {
+        runAndroidRestore(finishOnly: finishOnly, batch: receipt.folder) {
+            let result = Result { try AndroidImageRemoval.restore(receipt, finishOnly: finishOnly) }
+            return (result, AndroidImageRemoval.history(in: AndroidSystemImages.recoverySDKRoots().union([receipt.sdk])))
+        }
+    }
+
+    func runAndroidRestore(finishOnly: Bool, batch: URL? = nil, operation: @escaping @Sendable () ->
+        (Result<AndroidImageRemoval.RestoreResult, Error>, AndroidImageRemoval.History)) {
+        guard !specialtyReadOnly, !cleanupRunning, !running else { return }
+        runStorageOperation(activity: .restore, refreshScope: .disk) { _, onMove in
+            let outcome = operation()
+            if !finishOnly, case .success = outcome.0 { onMove() }
+            return outcome
+        } finished: { result, history in
+            self.androidHistory = history
+            switch result {
+            case .success(.complete): self.cleanupMessage = L("已原位恢复 Android 系统镜像。")
+            case .success(.pending):
+                self.cleanupMessage = history.entries.first { $0.folder == batch }?.finalizationHint
+                    ?? L("镜像已恢复，请在清理记录中重试收尾。")
             case .failure(let error): self.cleanupMessage = error.localizedDescription
             }
         }
@@ -689,8 +785,9 @@ final class ScanModel: ObservableObject {
         projectSpace = nil
         projectError = nil
         projectRunning = true
-        let stored = UserDefaults.standard.data(forKey: projectSpaceKey)
-        let baselines = stored.flatMap { try? JSONDecoder().decode([String: ProjectSpaceSnapshot].self, from: $0) } ?? [:]
+        let stored = defaults.data(forKey: projectSpaceKey)
+        let decoded = stored.flatMap { try? JSONDecoder().decode([String: ProjectSpaceSnapshot].self, from: $0) } ?? [:]
+        let baselines = decoded.filter { key, value in key == value.root && value.validSizes }
         let baseline = baselines[root.standardizedFileURL.path]
         let worker = Task.detached(priority: .utility) {
             let inspection = try ProjectInspection.scan(root)
@@ -718,7 +815,7 @@ final class ScanModel: ObservableObject {
                     updated[report.snapshot.root] = report.snapshot
                     let recent = updated.values.sorted { $0.measuredAt > $1.measuredAt }.prefix(32)
                     if let encoded = try? JSONEncoder().encode(Dictionary(uniqueKeysWithValues: recent.map { ($0.root, $0) })) {
-                        UserDefaults.standard.set(encoded, forKey: projectSpaceKey)
+                        defaults.set(encoded, forKey: projectSpaceKey)
                     }
                 }
                 suggestedProjectSizes[root.standardizedFileURL.path] = ProjectSummary(
@@ -734,13 +831,20 @@ final class ScanModel: ObservableObject {
 
     func cancelProject() { projectTask?.cancel() }
 
+    private func clearOperationFeedback() {
+        cleanupMessage = nil
+        moveFeedback = nil
+        freeSpaceChange = nil
+        messageFromRestore = false
+    }
+
     func editScope() {
         guard !running, !cleanupRunning else { return }
         discardAndroidRecovery()
         clearCleanupSelection()
         report = nil
         developmentItems = nil
-        cleanupMessage = nil
+        clearOperationFeedback()
         error = nil
     }
 
@@ -758,7 +862,7 @@ final class ScanModel: ObservableObject {
         guard report == nil, !running, !cleanupRunning, !specialtyReadOnly else { return }
         scope = categories
         defaults.set(scope.map(\.rawValue).sorted(), forKey: ScanCategory.key)
-        cleanupMessage = nil
+        clearOperationFeedback()
         error = nil
     }
 
@@ -823,12 +927,12 @@ final class ScanModel: ObservableObject {
 
     func restoreSpecialty(_ receipt: SpecialtyReceipt) {
         guard !specialtyReadOnly, !running, !cleanupRunning else { return }
-        runCleanup(activity: .restore) { storage in
+        runStorageOperation(activity: .restore) { storage, onMove in
             let store = storage.specialtyStore
-            let outcome = Result { try store.restoreSpecialty(receipt.id) }
-            return (outcome, try? store.specialtyReceipts())
+            let outcome = Result { try store.restoreSpecialty(receipt.id, expected: receipt.batch, onMove: onMove) }
+            return (outcome, Result { try store.specialtyHistory() })
         } finished: { outcome, receipts in
-            if let receipts { self.specialtyReceipts = receipts }
+            self.updateSpecialtyReceipts(receipts)
             switch outcome {
             case let .success(restored):
                 self.cleanupMessage = restored == receipt.remaining ? L("已恢复 %@ 项。", restored.formatted())
@@ -839,47 +943,69 @@ final class ScanModel: ObservableObject {
         }
     }
 
-    func loadCleanupReceipts() {
+    func loadCleanupReceipts(androidRoots: Set<URL>? = nil,
+                             downloadDirectory: URL = FileManager.default.temporaryDirectory) {
         guard !cleanupRunning else { return }
         runCleanup(activity: .history) { storage in
-            (Result { try storage.history() }, AndroidImageRemoval.receipts(in: AndroidSystemImages.recoverySDKRoots()),
-             Result { try storage.specialtyStore.specialtyHistory() }, Result { try storage.specialtyStore.issueHistory() })
-        } finished: { legacy, android, specialty, reports in
+            (Result { try storage.history() }, AndroidImageRemoval.history(in: androidRoots ?? AndroidSystemImages.recoverySDKRoots()),
+             Result { try storage.specialtyStore.specialtyHistory() }, Result { try storage.specialtyStore.issueHistory() },
+             AndroidImageCatalog.Temporary.interrupted(in: downloadDirectory))
+        } finished: { legacy, android, specialty, reports, downloads in
+            self.interruptedDownloads = downloads
             self.updateCleanupReceipts(legacy)
-            self.androidReceipts = android
-            switch specialty {
-            case let .success(history):
-                self.specialtyReceipts = history.receipts
-                if history.unreadable > 0 {
-                    let warning = L("有 %@ 条清理记录无法读取，其余批次仍可核对。", history.unreadable.formatted())
-                    self.cleanupHistoryMessage = [self.cleanupHistoryMessage, warning].compactMap { $0 }.joined(separator: " ")
-                }
-            case let .failure(error): self.cleanupHistoryMessage = error.localizedDescription
-            }
+            self.androidHistory = android
+            self.updateSpecialtyReceipts(specialty)
             switch reports {
             case .success(let items):
                 self.issueReports = items.reports
-                if items.unreadable > 0 {
-                    let warning = L("有 %@ 条清理记录无法读取，其余批次仍可核对。", items.unreadable.formatted())
-                    self.cleanupHistoryMessage = [self.cleanupHistoryMessage, warning].compactMap { $0 }.joined(separator: " ")
-                }
-            case .failure(let error): self.cleanupHistoryMessage = error.localizedDescription
+                self.reportUnreadableHistory(items.unreadable)
+            case .failure(let error):
+                self.issueReports = []
+                self.appendHistoryMessage(error.localizedDescription)
             }
+        }
+    }
+
+    private func appendHistoryMessage(_ message: String) {
+        cleanupHistoryMessage = [cleanupHistoryMessage, message].compactMap { $0 }.joined(separator: " ")
+    }
+
+    private func reportUnreadableHistory(_ count: Int) {
+        if count > 0 {
+            appendHistoryMessage(L("有 %@ 条清理记录无法读取，其余批次仍可核对。", count.formatted()))
+        }
+    }
+
+    private func updateSpecialtyReceipts(_ result: Result<(receipts: [SpecialtyReceipt], unreadable: Int), Error>) {
+        switch result {
+        case .success(let history):
+            specialtyReceipts = history.receipts
+            reportUnreadableHistory(history.unreadable)
+        case .failure(let error):
+            specialtyReceipts = []
+            appendHistoryMessage(error.localizedDescription)
         }
     }
 
     func restoreCleanup(_ receipt: CleanupReceipt) {
         guard !specialtyReadOnly, !running, !cleanupRunning else { return }
         cleanupHistoryMessage = nil
-        runCleanup(activity: .restore, refreshScope: receipt.plan.isXcode ? .xcode : .gradle) { storage in
-            let outcome = try storage.restore(receipt)
+        runStorageOperation(activity: .restore, refreshScope: receipt.plan.isXcode ? .xcode : .gradle) { storage, onMove in
+            // A rename may commit before a later journal write fails.
+            let outcome = Result { try storage.restore(receipt, onMove: onMove) }
             return (outcome, Result { try storage.history() })
-        } finished: { outcome, receipts in
+        } finished: { result, receipts in
+            self.updateCleanupReceipts(receipts)
+            let outcome: CleanupOutcome
+            do { outcome = try result.get() }
+            catch {
+                self.cleanupMessage = error.localizedDescription
+                return
+            }
             let pending = outcome.skipped + outcome.unexpected
             self.cleanupMessage = pending == 0
                 ? L("已恢复 %@ 项。", String(describing: outcome.done))
                 : L("已恢复 %@ 项，保留 %@ 项供核对。", String(describing: outcome.done), String(describing: pending))
-            self.updateCleanupReceipts(receipts)
         }
     }
 
@@ -891,6 +1017,7 @@ final class ScanModel: ObservableObject {
                 ? L("有 %@ 条清理记录无法读取。", String(updated.unavailable))
                 : nil
         case let .failure(error):
+            cleanupReceipts = []
             cleanupHistoryMessage = error.localizedDescription
         }
     }
@@ -900,11 +1027,23 @@ final class ScanModel: ObservableObject {
         _ operation: @escaping @Sendable (CleanupStorage) async throws -> T,
         finished: @escaping (T) -> Void
     ) {
-        if activity == .move || activity == .restore { moveFeedback = nil }
+        runStorageOperation(activity: activity, refreshScope: refreshScope, { storage, _ in
+            try await operation(storage)
+        }, finished: finished)
+    }
+
+    private func runStorageOperation<T: Sendable>(
+        activity: CleanupActivity, refreshScope: Scanner.CleanupScope? = nil,
+        _ operation: @escaping @Sendable (CleanupStorage, () -> Void) async throws -> T,
+        finished: @escaping (T) -> Void
+    ) {
         if activity == .move { taskFeedback?(nil) }
         cleanupActivity = activity
-        if activity == .history { cleanupHistoryMessage = nil }
-        else { cleanupMessage = nil }
+        if activity == .history || activity == .discardBackup || activity == .restore { cleanupHistoryMessage = nil }
+        // Reloading history supersedes a restore result, but must preserve the
+        // latest cleanup summary and any current unreadable-history warning.
+        if activity != .history || messageFromRestore { clearOperationFeedback() }
+        messageFromRestore = activity == .restore
         let service = cleanup
         let previous = result
         let worker = Task.detached(priority: .utility) {
@@ -914,32 +1053,37 @@ final class ScanModel: ObservableObject {
             }
             let before = activity == .move ? freeBytes() : nil
             let outcome: Result<T, Error>
-            do { outcome = .success(try await operation(service)) }
+            // Restore may throw after a successful rename (e.g. journal write
+            // failure). Invalidate stale selections only once a move happened.
+            var restored = false
+            do { outcome = .success(try await operation(service, { restored = true })) }
             catch { outcome = .failure(error) }
             let refreshed: ScanResult?
-            if let refreshScope, let previous {
+            if activity != .restore || restored || refreshScope == .disk, let refreshScope, let previous {
                 refreshed = try? Scanner.refreshAfterCleanup(previous, scope: refreshScope)
             } else {
                 refreshed = nil
             }
-            return (outcome, refreshed, before.flatMap { start in freeBytes().map { $0 - start } })
+            return (outcome, refreshed, restored, before.flatMap { start in freeBytes().map { $0 - start } })
         }
         Task {
-            let (outcome, refreshed, change) = await worker.value
-            if activity == .move || activity == .restore {
+            let (outcome, refreshed, restored, change) = await worker.value
+            if activity == .move || restored {
                 freeSpaceChange = change
                 stopRequest = nil
                 stopping = false
             }
             do { finished(try outcome.get()) }
             catch {
-                if activity == .history { cleanupHistoryMessage = error.localizedDescription }
+                if activity == .history || activity == .discardBackup { cleanupHistoryMessage = error.localizedDescription }
                 else {
                     cleanupMessage = error.localizedDescription
                 }
             }
-            if refreshScope != nil || activity == .restore {
-                if let refreshed { result = refreshed }
+            // Finishing a previous restore can unlink the ZIP without
+            // moving an image. Refresh capacity without resetting selection.
+            if let refreshed { result = refreshed }
+            if restored || (activity != .restore && refreshScope != nil) {
                 clearCleanupSelection()
                 report = nil
                 developmentItems = nil

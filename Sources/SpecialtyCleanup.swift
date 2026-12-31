@@ -68,7 +68,7 @@ struct SpecialtyArtifact: Codable, Identifiable, Equatable, Sendable {
     var id: String { url.path }
 }
 
-struct SpecialtyBatch: Codable, Sendable, Identifiable {
+struct SpecialtyBatch: Codable, Sendable, Identifiable, Equatable {
     let id: UUID
     let date: Date
     let artifacts: [SpecialtyArtifact]

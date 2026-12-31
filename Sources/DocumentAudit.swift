@@ -18,13 +18,13 @@ enum DocumentAudit {
         guard fstat(fd,&info) == 0, CleanupIdentity(info) == item.identity else { return false }
         guard let keeper = proof.keeper else { return true }
         guard let survivor = item.survivor, survivor.url == keeper,
-              DownloadAudit.identical(item.url, keeper, root: proof.root),
+              (try? DownloadAudit.identical(item.url, keeper, root: proof.root)) == true,
               lstat(keeper.path,&info) == 0, CleanupIdentity(info) == survivor.identity else { return false }
         return true
     }
 
-    private static func sample(_ file: URL, home: URL, size: Int64) -> Data? {
-        let fd = DownloadAudit.localFile(file, under: home)
+    private static func sample(_ file: URL, home: URL, size: Int64, excluded: @escaping (DownloadAudit.FileExclusion) -> Void) -> Data? {
+        let fd = DownloadAudit.localFile(file, under: home, excluded: excluded)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var hash = SHA256()
@@ -37,7 +37,8 @@ enum DocumentAudit {
     }
 
     static func scan(home: URL, scope: Set<ScanCategory>, storage: CleanupStorage,
-                     issues: inout [String:String], threshold: Int64 = 100_000_000, listings: ScanListings = ScanListings(), digests: ScanDigests? = nil) throws -> [SpecialtyCandidate] {
+                     issues: inout [String:String], threshold: Int64 = 100_000_000, listings: ScanListings = ScanListings(), digests: ScanDigests? = nil,
+                     compareFiles: (URL, URL, URL) throws -> Bool = DownloadAudit.identical) throws -> [SpecialtyCandidate] {
         var bySize = [Int64:[URL]]()
         var rows = [SpecialtyCandidate]()
         var remaining = 1_000_000
@@ -120,23 +121,30 @@ enum DocumentAudit {
             var samples = [Data:[URL]]()
             for url in files {
                 try Task.checkCancellation()
-                if let key = sample(url,home: home,size: size) { samples[key,default: []].append(url) }
-                else {
-                    issues[url.path] = L("无法核对文件内容，已保留")
-                    if large {
-                        rows.append(.init(url: url,kind: .largeDocument,bytes: size,artifact: nil,reason: L("项目文件或无法核实，保留")))
-                    }
+                var exclusion: DownloadAudit.FileExclusion?
+                if let key = sample(url, home: home, size: size, excluded: { exclusion = $0 }) {
+                    samples[key, default: []].append(url)
+                    continue
+                }
+                let reason: String
+                switch exclusion {
+                case .project: reason = L("项目文件，已保护")
+                case .permission: reason = L("无读取权限，已保留")
+                case nil: reason = L("无法核对文件内容，已保留")
+                }
+                if exclusion != .project { issues[url.path] = reason }
+                if large {
+                    rows.append(.init(url: url, kind: .largeDocument, bytes: size, artifact: nil, reason: reason))
                 }
             }
             for group in samples.values {
                 guard large || group.count > 1 else { continue }
-                var keepers = [String:SpecialtyArtifact]()
-                var unique = [String:SpecialtyArtifact]()
+                var byDigest = [String:[SpecialtyArtifact]]()
                 for url in group {
                     try Task.checkCancellation()
                     guard handles != nil, !busy.contains(url.path), budget >= size else {
                         if budget < size { issues[home.path] = L("达到文件核验上限，部分文件未检查") }
-                        if large { rows.append(.init(url: url,kind: .largeDocument,bytes: size,artifact: nil,reason: L("在用或未核实，保留"))) }
+                        if large { rows.append(.init(url: url,kind: .largeDocument,bytes: size,artifact: nil,reason: busy.contains(url.path) ? L("文件正在使用") : L("在用或未核实，保留"))) }
                         continue
                     }
                     budget -= size
@@ -145,24 +153,32 @@ enum DocumentAudit {
                         issues[url.path] = L("无法核对文件内容，已保留")
                         continue
                     }
-                    if compare, let keeper = keepers[file.fingerprint],
-                       DownloadAudit.identical(url,keeper.url,root: home) {
-                        let item = SpecialtyArtifact(url: url,kind: .duplicateDocument,identity: file.identity,parent: file.parent,
-                            survivor: .init(url: keeper.url,identity: keeper.identity,root: home),
-                            download: .init(root: home,keeper: keeper.url,extracted: false),fingerprint: file.fingerprint,bytes: file.bytes)
-                        unique.removeValue(forKey: keeper.id)
-                        rows.append(.init(url: url,kind: item.kind,bytes: item.bytes,artifact: nil,
-                            reason: DownloadAudit.duplicateReason(keeper: keeper.url,root: home),manualArtifact: item))
-                    } else {
-                        keepers[file.fingerprint] = file
-                        unique[file.id] = file
-                    }
+                    byDigest[file.fingerprint, default: []].append(file)
                 }
-                if large {
-                    for var file in unique.values {
-                        file.download = .init(root: home,keeper: nil,extracted: false)
-                        rows.append(.init(url: file.url,kind: file.kind,bytes: file.bytes,artifact: nil,
-                            reason: L("仅按大小列出，请确认无需保留"),manualArtifact: file))
+                for files in byDigest.values {
+                    let comparison = compare
+                        ? try DownloadAudit.compareGroup(files, root: home, issues: &issues, using: compareFiles)
+                        : DownloadAudit.Comparison()
+                    let keepers = Set(comparison.copies.values)
+                    let snapshots = Dictionary(files.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+                    for var file in files {
+                        let url = file.url
+                        if let key = comparison.copies[url], let keeper = snapshots[key] {
+                            let item = SpecialtyArtifact(url: url,kind: .duplicateDocument,identity: file.identity,parent: file.parent,
+                                survivor: .init(url: key,identity: keeper.identity,root: home),
+                                download: .init(root: home,keeper: key,extracted: false),fingerprint: file.fingerprint,bytes: file.bytes)
+                            rows.append(.init(url: url,kind: item.kind,bytes: item.bytes,artifact: nil,
+                                reason: DownloadAudit.duplicateReason(keeper: key,root: home),manualArtifact: item))
+                        } else if large && !keepers.contains(url) {
+                            if comparison.withheld.contains(url) || comparison.changed.contains(url) {
+                                rows.append(.init(url: url, kind: .largeDocument, bytes: file.bytes,
+                                                  artifact: nil, reason: L("无法核对文件内容，已保留")))
+                            } else {
+                                file.download = .init(root: home,keeper: nil,extracted: false)
+                                rows.append(.init(url: url,kind: file.kind,bytes: file.bytes,artifact: nil,
+                                    reason: L("仅按大小列出，请确认无需保留"),manualArtifact: file))
+                            }
+                        }
                     }
                 }
             }

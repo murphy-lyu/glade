@@ -296,6 +296,7 @@ enum AppleSimulatorRuntimes {
     // Never pass a name, a family, or a wildcard to simctl. Re-read the device
     // sets and dry-run the exact image immediately before each system operation.
     static func remove(_ selected: [DevelopmentCleanupItem],
+                       stop: () -> Bool = { false },
                        refresh: (UUID) throws -> [DevelopmentCleanupItem] = { try scan(target: $0) },
                        confirm: (PreviewIdentity, Int?) throws -> Void = confirmShutdown,
                        busy: () throws -> Bool = CleanupStorage.personal.xcodeIsBusy,
@@ -307,6 +308,7 @@ enum AppleSimulatorRuntimes {
         var removed = 0
         for item in selected {
             do {
+                guard !stop() else { throw CleanupError.stopped }
                 guard let target = item.appleRuntime else { throw CleanupError(L("运行时清单已变化，请重新扫描。")) }
                 let current = try refresh(target.uuid).filter { $0.appleRuntime?.uuid == target.uuid }
                 guard current.count == 1, let match = current.first, match.canPreview,
@@ -317,6 +319,9 @@ enum AppleSimulatorRuntimes {
                 try confirm(target, item.simulatorCount)
                 guard try !busy() else { throw CleanupError(L("请先退出 Xcode 并结束命令行构建，再操作这一批。")) }
                 let key = target.uuid.uuidString
+                // A stop can arrive during the preview or occupancy checks. Once
+                // submitted, finish verifying this command before honoring a stop.
+                guard !stop() else { throw CleanupError.stopped }
                 guard try request(["runtime", "delete", key], false) != nil,
                       let data = try request(["runtime", "list", "-j"], false),
                       let images = try? JSONDecoder().decode([String: RuntimeImage].self, from: data),

@@ -8,29 +8,98 @@ enum AndroidImageCatalog {
         let size: Int64
         let checksum: String
 
+        // Only history previews use this bounded, process-local cache. A fresh
+        // descriptor and matching stat are required even on a hit.
+        final class PreviewCache: @unchecked Sendable {
+            static let shared = PreviewCache()
+            private let lock = NSCondition()
+            private var pending = Set<URL>()
+            private var entries: [URL: (CleanupIdentity, Archive, Bool)] = [:]
+            private var reads = 0
+            var digestCount: Int { lock.withLock { reads } }
+
+            func result(for file: URL, identity: CleanupIdentity, archive: Archive,
+                        verify: () throws -> Bool) throws -> Bool {
+                // Coalesce reads of the same path, without locking other archives during I/O.
+                lock.lock()
+                while pending.contains(file) && !Task.isCancelled {
+                    _ = lock.wait(until: Date(timeIntervalSinceNow: 0.1))
+                }
+                if Task.isCancelled {
+                    lock.unlock()
+                    throw CancellationError()
+                }
+                if let entry = entries[file], entry.0 == identity, entry.1 == archive {
+                    lock.unlock()
+                    return entry.2
+                }
+                pending.insert(file)
+                reads += 1
+                lock.unlock()
+                defer {
+                    lock.lock()
+                    pending.remove(file)
+                    lock.broadcast()
+                    lock.unlock()
+                }
+                let verified = try verify()
+                lock.withLock {
+                    // A sorted scan just over capacity would thrash a FIFO or LRU.
+                    if entries[file] == nil, entries.count >= 128, let victim = entries.keys.randomElement() {
+                        entries.removeValue(forKey: victim)
+                    }
+                    entries[file] = (identity, archive, verified)
+                }
+                return verified
+            }
+        }
+
         func verify(file: URL) throws -> Bool {
+            guard file.isFileURL else { return false }
+            var info = stat()
+            guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
+            return try inspect(file: file, identity: CleanupIdentity(info))
+        }
+
+        // False means a confirmed content/size mismatch. Access errors, short
+        // reads, cancellation and changes during verification never mean damage.
+        func inspect(file: URL, identity: CleanupIdentity, trusted: CleanupIdentity? = nil,
+                     cache: PreviewCache? = nil) throws -> Bool {
+            try Task.checkCancellation()
+            let failure = CleanupError(L("无法读取恢复归档，请检查访问权限后刷新记录。"))
             var before = stat()
-            guard file.isFileURL, lstat(file.path, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
-                  before.st_flags & UInt32(SF_DATALESS) == 0, before.st_size == size else { return false }
+            guard lstat(file.path, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
+                  before.st_flags & UInt32(SF_DATALESS) == 0, CleanupIdentity(before) == identity else { throw failure }
             let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-            guard fd >= 0 else { return false }
+            guard fd >= 0 else { throw failure }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             defer { try? handle.close() }
-            var opened = stat()
-            guard fstat(fd, &opened) == 0, opened.st_dev == before.st_dev,
-                  opened.st_ino == before.st_ino, opened.st_size == size else { return false }
-            let actual: String
-            switch checksum.utf8.count {
-            case 40: actual = try digest(handle, using: Insecure.SHA1())
-            case 64: actual = try digest(handle, using: SHA256())
-            default: return false
+            func stable() -> Bool {
+                var opened = stat(), named = stat()
+                return fstat(fd, &opened) == 0 && lstat(file.path, &named) == 0
+                    && CleanupIdentity(opened) == identity && CleanupIdentity(named) == identity
             }
-            var after = stat()
-            var named = stat()
-            return actual == checksum && fstat(fd, &after) == 0 && lstat(file.path, &named) == 0
-                && after.st_dev == named.st_dev && after.st_ino == named.st_ino && after.st_size == size
-                && opened.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec
-                && opened.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec
+            guard stable() else { throw failure }
+            func check() throws -> Bool {
+                guard stable() else { throw failure }
+                try Task.checkCancellation()
+                let actual: String
+                switch checksum.utf8.count {
+                case 40: actual = try digest(handle, using: Insecure.SHA1())
+                case 64: actual = try digest(handle, using: SHA256())
+                default: throw failure
+                }
+                guard stable() else { throw failure }
+                return actual == checksum
+            }
+            let valid: Bool
+            if identity.size != size { valid = false }
+            else if let cache {
+                valid = try trusted == identity || cache.result(for: file, identity: identity, archive: self, verify: check)
+            } else { valid = try check() }
+            try Task.checkCancellation()
+            guard stable() else { throw failure }
+            return valid
         }
 
         private func digest<H: HashFunction>(_ handle: FileHandle, using initial: H) throws -> String {
@@ -39,10 +108,10 @@ enum AndroidImageCatalog {
             while let bytes = try handle.read(upToCount: 1_048_576), !bytes.isEmpty {
                 try Task.checkCancellation()
                 total += Int64(bytes.count)
-                guard total <= size else { return "" }
+                guard total <= size else { throw CocoaError(.fileReadCorruptFile) }
                 hasher.update(data: bytes)
             }
-            guard total == size else { return "" }
+            guard total == size else { throw CocoaError(.fileReadUnknown) }
             return hasher.finalize().map { String(format: "%02x", $0) }.joined()
         }
     }
@@ -117,7 +186,150 @@ enum AndroidImageCatalog {
         let archive: Archive
         let file: URL
 
-        func discard() { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        // Only temporary downloads belong to this selection. A saved archive
+        // belongs to the recovery journal and must survive cancellation.
+        var temporary: Temporary? = nil
+        // An open handle makes this selection visible to occupancy checks
+        // across Glade processes. The OS closes it even after a crash.
+        var lease: FileHandle? = nil
+        var temporaryFolder: URL? { temporary?.folder }
+
+        func discard() {
+            temporary?.discardSelection()
+        }
+    }
+
+    struct Temporary: Identifiable, Sendable {
+        struct Manifest: Codable, Equatable, Sendable {
+            let folder: AndroidImagePackage.DirectoryIdentity
+            let file: CleanupIdentity
+        }
+        let folder: URL
+        let proof: Manifest
+        var id: String { folder.path }
+        var file: URL { folder.appendingPathComponent("download.zip") }
+        var isCurrent: Bool {
+            var info = stat()
+            let metadata = folder.appendingPathComponent("manifest.json")
+            guard AndroidImagePackage.DirectoryIdentity(folder) == proof.folder,
+                  let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path),
+                  Set(names) == ["manifest.json", "download.zip"],
+                  lstat(metadata.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+                  info.st_uid == geteuid(), info.st_size <= 4096,
+                  let data = try? Data(contentsOf: metadata),
+                  let saved = try? JSONDecoder().decode(Manifest.self, from: data),
+                  saved.folder == proof.folder, saved.file.matchesMovedFile(proof.file),
+                  lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_nlink == 1, info.st_uid == geteuid() else { return false }
+            return proof.file.matchesMovedFile(CleanupIdentity(info))
+        }
+
+        private static func root(_ directory: URL) -> URL {
+            directory.resolvingSymlinksInPath().appendingPathComponent("Glade-Android-Downloads", isDirectory: true)
+        }
+        private static func owned(_ url: URL) -> Bool {
+            var info = stat()
+            return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+                && info.st_uid == geteuid() && info.st_mode & 0o077 == 0
+        }
+
+        static func stage(_ partial: URL, in directory: URL, package: AndroidImagePackage,
+                          archive: Archive, verified: CleanupIdentity? = nil) throws -> RecoveryArchive {
+            let fd = open(partial.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+            let lease = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_nlink == 1, info.st_uid == geteuid(), info.st_size == archive.size else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            let source = CleanupIdentity(info)
+            guard verified == nil || verified == source else { throw CocoaError(.fileReadUnknown) }
+            let fm = FileManager.default
+            let base = root(directory)
+            let permissions: [FileAttributeKey:Any] = [.posixPermissions: 0o700]
+            if !fm.fileExists(atPath: base.path) {
+                try fm.createDirectory(at: base, withIntermediateDirectories: false, attributes: permissions)
+            }
+            guard owned(base) else { throw CocoaError(.fileWriteNoPermission) }
+            let folder = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: false, attributes: permissions)
+            let manifest = folder.appendingPathComponent("manifest.json")
+            var published = false
+            var written: CleanupIdentity?
+            defer {
+                if !published {
+                    if let written, lstat(manifest.path, &info) == 0, CleanupIdentity(info) == written {
+                        _ = unlink(manifest.path)
+                    }
+                    _ = rmdir(folder.path)
+                }
+            }
+            guard let identity = AndroidImagePackage.DirectoryIdentity(folder), source.device == identity.device else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            let batch = Temporary(folder: folder, proof: Manifest(folder: identity, file: source))
+            try JSONEncoder().encode(batch.proof).write(to: manifest, options: .withoutOverwriting)
+            guard lstat(manifest.path, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+            written = CleanupIdentity(info)
+            try Task.checkCancellation()
+            guard lstat(partial.path, &info) == 0, CleanupIdentity(info) == source,
+                  AndroidImagePackage.DirectoryIdentity(folder) == identity,
+                  renameatx_np(AT_FDCWD, partial.path, AT_FDCWD, batch.file.path, UInt32(RENAME_EXCL)) == 0
+            else { throw CocoaError(.fileWriteUnknown) }
+            published = true
+            guard batch.isCurrent else { throw CocoaError(.fileReadUnknown) }
+            return RecoveryArchive(package: package, archive: archive, file: batch.file, temporary: batch, lease: lease)
+        }
+
+        // A new sibling may appear after enumeration. Never remove the tree
+        // recursively when cancelling a selection.
+        fileprivate func discardSelection() {
+            let fd = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return }
+            defer { close(fd) }
+            var state = stat()
+            guard fstat(fd, &state) == 0, state.st_dev == proof.folder.device,
+                  state.st_ino == proof.folder.inode,
+                  fstatat(fd, "manifest.json", &state, AT_SYMLINK_NOFOLLOW) == 0 else { return }
+            let manifest = CleanupIdentity(state)
+            guard isCurrent, fstatat(fd, "download.zip", &state, AT_SYMLINK_NOFOLLOW) == 0,
+                  state.st_nlink == 1, proof.file.matchesMovedFile(CleanupIdentity(state)),
+                  unlinkat(fd, "download.zip", 0) == 0,
+                  fstatat(fd, "manifest.json", &state, AT_SYMLINK_NOFOLLOW) == 0,
+                  CleanupIdentity(state) == manifest, unlinkat(fd, "manifest.json", 0) == 0,
+                  AndroidImagePackage.DirectoryIdentity(folder) == proof.folder else { return }
+            _ = rmdir(folder.path)
+        }
+
+        static func interrupted(in directory: URL = FileManager.default.temporaryDirectory) -> [Self] {
+            let base = root(directory)
+            guard owned(base), let names = try? FileManager.default.contentsOfDirectory(atPath: base.path) else { return [] }
+            let candidates: [Self] = names.compactMap { name in
+                let folder = base.appendingPathComponent(name, isDirectory: true)
+                guard UUID(uuidString: name) != nil, owned(folder),
+                      let identity = AndroidImagePackage.DirectoryIdentity(folder) else { return nil }
+                var info = stat()
+                guard lstat(folder.appendingPathComponent("download.zip").path, &info) == 0 else { return nil }
+                let item = Temporary(folder: folder, proof: Manifest(folder: identity, file: CleanupIdentity(info)))
+                return item.isCurrent ? item : nil
+            }
+            guard !candidates.isEmpty, let busy = try? SpecialtyInspection.busyDownloads(candidates.map(\.file)) else { return [] }
+            return candidates.filter { !busy.contains($0.file.path) }
+        }
+
+        func abandon(in directory: URL = FileManager.default.temporaryDirectory, trash: (URL) throws -> Void) throws {
+            let base = Self.root(directory)
+            guard folder.deletingLastPathComponent().path == base.path, Self.owned(base), Self.owned(folder),
+                  isCurrent, try SpecialtyInspection.busyDownloads([file]).isEmpty, isCurrent else {
+                throw CleanupError(L("无法核实 Android 恢复副本。"))
+            }
+            try trash(folder)
+            var info = stat()
+            guard lstat(folder.path, &info) != 0, errno == ENOENT else {
+                throw CleanupError(L("无法核实 Android 恢复副本。"))
+            }
+        }
     }
 
     static func prepareRecovery(_ package: AndroidImagePackage, expected: Archive, in directory: URL) async throws -> RecoveryArchive {
@@ -139,22 +351,20 @@ enum AndroidImageCatalog {
         var request = URLRequest(url: expected.url)
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let (partial, response) = try await session.download(for: request)
-        defer { try? FileManager.default.removeItem(at: partial) }
+        var state = stat()
+        guard lstat(partial.path, &state) == 0, state.st_mode & S_IFMT == S_IFREG, state.st_nlink == 1 else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let downloaded = CleanupIdentity(state)
+        defer {
+            if lstat(partial.path, &state) == 0, CleanupIdentity(state) == downloaded { _ = unlink(partial.path) }
+        }
         guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == expected.url,
               try expected.verify(file: partial) else { throw URLError(.cannotDecodeContentData) }
         try Task.checkCancellation()
 
-        let storage = directory.appendingPathComponent("Glade-Android-\(UUID())", isDirectory: true)
-        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        let file = storage.appendingPathComponent(expected.url.lastPathComponent)
-        do {
-            try FileManager.default.moveItem(at: partial, to: file)
-            return RecoveryArchive(package: package, archive: expected, file: file)
-        } catch {
-            try? FileManager.default.removeItem(at: storage)
-            throw error
-        }
+        guard lstat(partial.path, &state) == 0, CleanupIdentity(state) == downloaded else { throw CocoaError(.fileReadUnknown) }
+        return try Temporary.stage(partial, in: directory, package: package, archive: expected, verified: downloaded)
     }
 
     static func annotate(_ rows: [DevelopmentCleanupItem]) async throws -> [DevelopmentCleanupItem] {
