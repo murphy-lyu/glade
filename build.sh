@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")"
+if [[ $0 != glade-driver ]]; then
+    cd "$(dirname "$0")"
+    exec /usr/bin/python3 Checks/build_gate.py development "$@"
+fi
 export MACOSX_DEPLOYMENT_TARGET=13.0
 # Development builds remain ad hoc. Local upgrades must explicitly request a stable identity.
 app="Build/Glade.app"
